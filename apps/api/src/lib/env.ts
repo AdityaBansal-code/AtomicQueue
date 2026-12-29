@@ -23,7 +23,7 @@ const envSchema = z.object({
   // the scoring job silently no-ops and `Booking.noShowRiskNote` stays
   // null — AI is never load-bearing here.
   GEMINI_API_KEY: z.string().min(1).optional(),
-  GEMINI_MODEL: z.string().min(1).default('gemini-1.5-flash'),
+  GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
 });
 
 // `.env.example` tells people to leave optional values blank (`KEY=`), which

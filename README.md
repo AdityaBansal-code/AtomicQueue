@@ -70,7 +70,7 @@ Browser (React)  <--- HTTP + Socket.IO --->  Express API (apps/api)
 | Sessions, rate limiting, queues | Redis (e.g. Upstash), BullMQ |
 | Real time | Socket.IO |
 | Email | Resend (optional) |
-| AI (optional) | Google Gemini, default model `gemini-1.5-flash` |
+| AI (optional) | Google Gemini, default model `gemini-3.5-flash-lite` |
 | Monorepo | npm workspaces and Turborepo |
 
 ## Project structure
