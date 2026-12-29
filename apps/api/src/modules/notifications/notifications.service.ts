@@ -11,6 +11,12 @@ export interface SendEmailInput {
   html?: string;
 }
 
+export interface ReminderEmailInput extends SendEmailInput {
+  bookingId: string;
+  slotId: string;
+  reminderVersion: number;
+}
+
 export interface EmailSender {
   sendEmail(input: SendEmailInput): Promise<void>;
 }
@@ -123,10 +129,15 @@ export async function enqueueTransactionalEmail(
  * enqueues the job to run immediately (a negative delay clamps to 0).
  */
 export async function enqueueReminderEmail(
-  input: SendEmailInput,
+  input: ReminderEmailInput,
   sendAt: Date,
 ): Promise<void> {
   const delay = Math.max(0, sendAt.getTime() - Date.now());
 
-  await jobsQueue.add(SEND_REMINDER_EMAIL_JOB, input, { delay });
+  await jobsQueue.add(SEND_REMINDER_EMAIL_JOB, input, {
+    delay,
+    jobId: 'reminder-' + input.bookingId + '-' + input.reminderVersion + '-' + sendAt.getTime(),
+    removeOnComplete: { age: 7 * 86_400, count: 1000 },
+    removeOnFail: { age: 7 * 86_400, count: 1000 },
+  });
 }

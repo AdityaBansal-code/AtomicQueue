@@ -26,6 +26,7 @@ export interface BookingDocument {
   accessTokenExpiresAt: Date | null;
 
   noShowRiskNote: string | null;
+  reminderVersion: number;
 
   createdAt: Date;
   cancelledAt: Date | null;
@@ -86,6 +87,8 @@ const bookingSchema = new Schema<BookingDocument>(
       type: Date,
       default: null,
     },
+
+    reminderVersion: { type: Number, default: 0, required: true },
 
     noShowRiskNote: {
       type: String,

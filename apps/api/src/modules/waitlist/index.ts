@@ -5,6 +5,8 @@ export {
   markWaitlistEntryNotified,
   notifyNextWaitlistEntry,
   expireWaitlistEntry,
+  expireStaleWaitlistEntries,
+  markWaitlistEntryConverted,
   type JoinWaitlistInput,
   type WaitlistEntryItem,
 } from './waitlist.service.js';

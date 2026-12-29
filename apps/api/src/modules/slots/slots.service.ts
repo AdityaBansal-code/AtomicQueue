@@ -12,6 +12,7 @@
 
 import { DateTime } from 'luxon';
 import { Types } from 'mongoose';
+import { AppError } from '../../lib/Apperror.js';
 
 import type {
   ProviderAvailability,
@@ -227,7 +228,8 @@ export async function generateWeeklySlots(
     return { created: 0, skippedExisting: 0, skippedInactiveProviders: 0 };
   }
 
-  const templates: ProviderAvailability[] = await getAvailability(businessId);
+  const templates: ProviderAvailability[] = (await getAvailability(businessId))
+    .sort((a, b) => a.id.localeCompare(b.id));
 
   const now = DateTime.utc();
 
@@ -288,25 +290,33 @@ export async function generateWeeklySlots(
       }
     }
 
-    // Skip candidates that already have a slot; the model's unique
-    // index is the backstop for any remaining race.
+    // An exact-start unique index alone cannot protect a 09:00-09:30
+    // appointment from a 09:15-09:45 appointment on the same capacity unit.
+    // Compare half-open intervals, including slots created from older templates.
+    const sortedTicks = [...ticks].sort((a, b) => a.getTime() - b.getTime());
+    const firstStart = sortedTicks[0];
+    const lastEnd = new Date(sortedTicks[sortedTicks.length - 1].getTime() + service.durationMinutes * 60_000);
     const existing = await SlotModel.find({
       businessId,
       providerId: template.providerId,
       providerType: template.providerType,
-      datetime: { $in: ticks },
-    })
-      .select({ datetime: 1, unitIndex: 1 })
-      .lean();
+      datetime: { $lt: lastEnd },
+      $expr: { $gt: [{ $add: ['$datetime', { $multiply: ['$durationMinutes', 60_000] }] }, firstStart] },
+    }).select({ datetime: 1, durationMinutes: 1, unitIndex: 1 }).lean();
 
-    const existingKeys = new Set(
-      existing.map((slot) => `${slot.datetime.getTime()}|${slot.unitIndex}`),
-    );
-
-    const toInsert = candidates.filter(
-      (candidate) =>
-        !existingKeys.has(`${candidate.datetime.getTime()}|${candidate.unitIndex}`),
-    );
+    const intervals = existing.map((slot) => ({
+      start: slot.datetime.getTime(),
+      end: slot.datetime.getTime() + slot.durationMinutes * 60_000,
+      unit: slot.unitIndex,
+    }));
+    const toInsert: SlotCandidate[] = [];
+    for (const candidate of candidates.sort((a, b) => a.datetime.getTime() - b.datetime.getTime())) {
+      const start = candidate.datetime.getTime();
+      const end = start + service.durationMinutes * 60_000;
+      if (intervals.some((x) => x.unit === candidate.unitIndex && start < x.end && x.start < end)) continue;
+      toInsert.push(candidate);
+      intervals.push({ start, end, unit: candidate.unitIndex });
+    }
 
     result.skippedExisting += candidates.length - toInsert.length;
 
@@ -507,6 +517,7 @@ export interface PublicAvailabilityFilter {
   serviceId?: string;
   providerId?: string;
   providerType?: ProviderType;
+  waitlistToken?: string;
 }
 
 export interface PublicAvailabilityBucket {
@@ -519,6 +530,7 @@ export interface PublicAvailabilityBucket {
   total: number;
   /** Units still status: 'available'. Never a specific unit — units aren't distinguishable to a customer. */
   remaining: number;
+  reservedForYou: boolean;
 }
 
 /**
@@ -546,12 +558,16 @@ export async function getPublicAvailabilityBuckets(
   if (filter.providerId !== undefined) match.providerId = filter.providerId;
   if (filter.providerType !== undefined) match.providerType = filter.providerType;
 
+  const reservedForYou = filter.waitlistToken
+    ? { $eq: ['$reservedForWaitlistToken', { $literal: filter.waitlistToken }] }
+    : false;
   const buckets = await SlotModel.aggregate<{
     _id: { providerId: string; providerType: ProviderType; datetime: Date };
     serviceId: string;
     durationMinutes: number;
     total: number;
     remaining: number;
+    reservedForYou: number;
   }>([
     { $match: match },
     {
@@ -568,8 +584,16 @@ export async function getPublicAvailabilityBuckets(
         durationMinutes: { $first: '$durationMinutes' },
         total: { $sum: 1 },
         remaining: {
-          $sum: { $cond: [{ $eq: ['$status', 'available'] }, 1, 0] },
+          $sum: { $cond: [
+            { $and: [
+              { $eq: ['$status', 'available'] },
+              { $or: [{ $eq: [{ $ifNull: ['$reservedForWaitlistToken', null] }, null] }, reservedForYou] },
+            ] }, 1, 0,
+          ] },
         },
+        reservedForYou: { $max: { $cond: [
+          { $and: [{ $eq: ['$status', 'available'] }, reservedForYou] }, 1, 0,
+        ] } },
       },
     },
     { $sort: { '_id.datetime': 1 } },
@@ -583,6 +607,7 @@ export async function getPublicAvailabilityBuckets(
     durationMinutes: bucket.durationMinutes,
     total: bucket.total,
     remaining: bucket.remaining,
+    reservedForYou: bucket.reservedForYou === 1,
   }));
 }
 
@@ -798,7 +823,7 @@ export async function blockSlot(
   const slot = await SlotModel.findOneAndUpdate(
     { _id: slotId, businessId, status: 'available' },
     { status: 'blocked' },
-    { new: true },
+    { returnDocument: 'after' },
   ).lean();
 
   if (slot) {
@@ -848,6 +873,7 @@ export async function getRemainingCapacity(
     serviceId,
     datetime: parsedDatetime,
     status: 'available',
+    reservedForWaitlistToken: null,
   });
 }
 
@@ -906,10 +932,11 @@ export async function confirmAvailableSlot(
   providerType: ProviderType,
   serviceId: string,
   datetime: Date | string,
+  session?: ClientSession,
 ): Promise<ConfirmAvailableSlotResult | null> {
   const parsedDatetime = new Date(datetime);
 
-  if (Number.isNaN(parsedDatetime.getTime())) {
+  if (Number.isNaN(parsedDatetime.getTime()) || parsedDatetime.getTime() <= Date.now()) {
     return null;
   }
 
@@ -925,13 +952,14 @@ export async function confirmAvailableSlot(
       providerId,
       providerType,
       serviceId,
-      datetime: parsedDatetime,
+      datetime: { $eq: parsedDatetime, $gt: new Date() },
       status: 'available',
+      reservedForWaitlistToken: null,
     },
     {
       status: 'confirmed',
     },
-    { new: true },
+    { returnDocument: 'after', session },
   )
     .select({ _id: 1 })
     .lean();
@@ -942,23 +970,9 @@ export async function confirmAvailableSlot(
 
   const slotId = String(slot._id);
 
-  // A confirm permanently consumes one unit of public availability, so
-  // this is a bucket-count update (§4b), not a single-slot status ping
-  // — the customer browsing page never knew this slotId to begin with.
-  const remaining = await getRemainingCapacity(
-    businessId,
-    providerId,
-    providerType,
-    serviceId,
-    parsedDatetime,
-  );
-
-  emitSlotUpdate(businessId, {
-    providerId,
-    providerType,
-    datetime: parsedDatetime.toISOString(),
-    remaining,
-  });
+  if (!session) {
+    await emitBookingConfirmationUpdate(businessId, providerId, providerType, serviceId, parsedDatetime);
+  }
 
   return { slotId };
 }
@@ -968,6 +982,7 @@ export type ClaimSlotResult =
       ok: true;
       slotId: string;
       holdVersion: string;
+      heldUntil: Date;
     }
   | {
       ok: false;
@@ -1014,7 +1029,7 @@ export async function claimSlot(
 ): Promise<ClaimSlotResult> {
   const parsedDatetime = new Date(datetime);
 
-  if (Number.isNaN(parsedDatetime.getTime())) {
+  if (Number.isNaN(parsedDatetime.getTime()) || parsedDatetime.getTime() <= Date.now()) {
     return { ok: false, error: 'SLOT_NOT_AVAILABLE' };
   }
 
@@ -1026,52 +1041,39 @@ export async function claimSlot(
 
   const holdVersion = new Types.ObjectId().toString();
 
-  const slot = await SlotModel.findOneAndUpdate(
+  const holdUntil = new Date(Date.now() + 5 * 60_000);
+  const tryClaim = (token: string | null) => SlotModel.findOneAndUpdate(
     {
       businessId,
       providerId,
       providerType,
       serviceId,
-      datetime: parsedDatetime,
+      datetime: { $eq: parsedDatetime, $gt: new Date() },
       status: 'available',
-      ...(waitlistToken
-        ? {
-            $or: [
-              { reservedForWaitlistToken: null },
-              { reservedForWaitlistToken: { $exists: false } },
-              { reservedForWaitlistToken: waitlistToken },
-            ],
-          }
-        : {
-            $or: [
-              { reservedForWaitlistToken: null },
-              { reservedForWaitlistToken: { $exists: false } },
-            ],
-          }),
+      reservedForWaitlistToken: token,
     },
     {
       status: 'held',
       holdVersion,
       heldBySessionId: sessionId,
-      heldUntil: new Date(Date.now() + 5 * 60 * 1000), // 5 minutes hold
+      heldUntil: holdUntil,
     },
-    { new: true, session },
+    { returnDocument: 'after', session },
   )
     .select({ _id: 1 })
     .lean();
 
+  const slot = (waitlistToken ? await tryClaim(waitlistToken) : null) ?? await tryClaim(null);
   if (slot) {
     const slotId = String(slot._id);
 
-    emitSlotUpdate(businessId, {
-      slotId,
-      status: 'held',
-    });
+    if (!session) emitSlotUpdate(businessId, { slotId, status: 'held' });
 
     return {
       ok: true,
       slotId,
       holdVersion,
+      heldUntil: holdUntil,
     };
   }
 
@@ -1141,7 +1143,7 @@ export async function releaseHeldSlot(
       },
     },
     {
-      new: false,
+      returnDocument: 'before',
     },
   )
     .select({ _id: 1, businessId: 1 })
@@ -1181,7 +1183,7 @@ export async function cancelConfirmedSlot(
     },
     {
       session,
-      new: false,
+      returnDocument: 'before',
     },
   )
     .select({ _id: 1 })
@@ -1210,7 +1212,7 @@ export async function rescheduleConfirmedSlots(
 
   const parsedDatetime = new Date(datetime);
 
-  if (Number.isNaN(parsedDatetime.getTime())) {
+  if (Number.isNaN(parsedDatetime.getTime()) || parsedDatetime.getTime() <= Date.now()) {
     return null;
   }
 
@@ -1267,8 +1269,9 @@ export async function rescheduleConfirmedSlots(
       providerId,
       providerType,
       serviceId: targetServiceId,
-      datetime: parsedDatetime,
+      datetime: { $eq: parsedDatetime, $gt: new Date() },
       status: 'available',
+      reservedForWaitlistToken: null,
     },
     {
       $set: {
@@ -1281,7 +1284,7 @@ export async function rescheduleConfirmedSlots(
     },
     {
       session,
-      new: true,
+      returnDocument: 'after',
     },
   )
     .select({
@@ -1310,7 +1313,7 @@ export async function rescheduleConfirmedSlots(
     },
     {
       session,
-      new: false,
+      returnDocument: 'before',
     },
   )
     .select({ _id: 1 })
@@ -1342,6 +1345,8 @@ export async function confirmHeldSlot(
       businessId,
       status: 'held',
       holdVersion,
+      heldUntil: { $gt: new Date() },
+      datetime: { $gt: new Date() },
     },
     {
       $set: {
@@ -1351,16 +1356,24 @@ export async function confirmHeldSlot(
         holdVersion: 1,
         heldBySessionId: 1,
         heldUntil: 1,
+        reservedForWaitlistEntryId: 1,
+        reservedForWaitlistToken: 1,
       },
     },
     {
       session,
-      new: true,
+      returnDocument: 'before',
     },
   )
-    .select({ _id: 1 })
+    .select({ _id: 1, reservedForWaitlistEntryId: 1 })
     .lean();
 
+  if (slot?.reservedForWaitlistEntryId) {
+    const { markWaitlistEntryConverted } = await import('../waitlist/index.js');
+    if (!await markWaitlistEntryConverted(businessId, slot.reservedForWaitlistEntryId, session)) {
+      throw new AppError(409, 'WAITLIST_RESERVATION_EXPIRED', 'The waitlist reservation is no longer active.');
+    }
+  }
   return Boolean(slot);
 }
 
@@ -1379,7 +1392,7 @@ export async function releaseExistingHoldForSession(
       $set: { status: 'available' },
       $unset: { holdVersion: 1, heldBySessionId: 1, heldUntil: 1 },
     },
-    { new: false, session },
+    { returnDocument: 'before', session },
   )
     .select({ _id: 1, holdVersion: 1 })
     .lean();
@@ -1391,10 +1404,7 @@ export async function releaseExistingHoldForSession(
   const slotId = String(slot._id);
   const holdVersion = slot.holdVersion as string;
 
-  emitSlotUpdate(businessId, {
-    slotId,
-    status: 'available',
-  });
+  if (!session) emitSlotUpdate(businessId, { slotId, status: 'available' });
 
   return { slotId, holdVersion };
 }
@@ -1404,32 +1414,42 @@ export async function reserveSlotForWaitlist(
   slotId: string,
   entryId: string,
   token: string,
+  session?: ClientSession,
 ): Promise<boolean> {
   const slot = await SlotModel.findOneAndUpdate(
-    { _id: slotId, businessId, status: 'available' },
+    { _id: slotId, businessId, status: 'available', datetime: { $gt: new Date() }, reservedForWaitlistToken: null },
     {
       $set: {
         reservedForWaitlistEntryId: entryId,
         reservedForWaitlistToken: token,
       },
     },
-    { new: false },
+    { returnDocument: 'before', session },
   ).lean();
   return Boolean(slot);
 }
 
+export async function hasActiveWaitlistHold(entryId: string, session: ClientSession): Promise<boolean> {
+  return Boolean(await SlotModel.exists({
+    reservedForWaitlistEntryId: entryId, status: 'held', heldUntil: { $gt: new Date() },
+  }).session(session));
+}
+
 export async function releaseWaitlistReservation(
   entryId: string,
+  session?: ClientSession,
 ): Promise<{ slotId: string; businessId: string } | null> {
   const slot = await SlotModel.findOneAndUpdate(
-    { reservedForWaitlistEntryId: entryId },
+    { reservedForWaitlistEntryId: entryId,
+      $or: [{ status: { $ne: 'held' } }, { heldUntil: { $lte: new Date() } }],
+    },
     {
       $unset: {
         reservedForWaitlistEntryId: 1,
         reservedForWaitlistToken: 1,
       },
     },
-    { new: false },
+    { returnDocument: 'before', session },
   )
     .select({ _id: 1, businessId: 1 })
     .lean();
@@ -1465,7 +1485,7 @@ export async function releaseExpiredHolds(businessId: string): Promise<number> {
         $set: { status: 'available' },
         $unset: { holdVersion: 1, heldBySessionId: 1, heldUntil: 1 },
       },
-      { new: false },
+      { returnDocument: 'before' },
     )
       .select({ _id: 1 })
       .lean();

@@ -91,6 +91,12 @@ function sendWriteError(
     case 'SERVICE_INACTIVE':
       fields.serviceId = 'That service is inactive';
       break;
+    case 'INVALID_WINDOW':
+      fields.weeklyWindows = 'Start time must be before end time on the same day';
+      break;
+    case 'WINDOW_OVERLAP':
+      fields.weeklyWindows = 'This provider already has availability during this time';
+      break;
     case 'PROVIDER_NOT_FOUND':
       fields.providerId =
         'That provider does not exist for this business';

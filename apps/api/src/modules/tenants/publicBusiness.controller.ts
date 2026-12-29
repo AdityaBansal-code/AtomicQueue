@@ -116,8 +116,13 @@ export const getPublicBusinesses = asyncHandler(async (req, res) => {
 
   // ── cursor ─────────────────────────────────────────────────────────
   let cursor: BusinessCursorKey | undefined;
-  if (req.query.cursor !== undefined) {
-    const rawCursor = firstQueryValue(req.query.cursor);
+  const backwards = req.query.before !== undefined;
+  if (backwards && req.query.cursor !== undefined) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', message: 'Use cursor or before, not both.' } });
+    return;
+  }
+  if (backwards || req.query.cursor !== undefined) {
+    const rawCursor = firstQueryValue(backwards ? req.query.before : req.query.cursor);
     const decoded = rawCursor ? decodeCursor(rawCursor) : null;
     if (!decoded) {
       res.status(400).json({
@@ -154,10 +159,11 @@ export const getPublicBusinesses = asyncHandler(async (req, res) => {
   // ── page ───────────────────────────────────────────────────────────
   const serviceSummaries = await getActiveServiceSummaryByBusiness();
 
-  const { items, hasMore, nextKey } = await listBusinessesPage({
+  const { items, hasMore, nextKey, previousKey } = await listBusinessesPage({
     query: q,
     limit,
     cursor,
+    direction: backwards ? 'backward' : 'forward',
     includeIds: [...serviceSummaries.keys()],
   });
 
@@ -177,6 +183,7 @@ export const getPublicBusinesses = asyncHandler(async (req, res) => {
     }),
     pagination: {
       nextCursor: nextKey ? encodeCursor(nextKey) : null,
+      previousCursor: previousKey ? encodeCursor(previousKey) : null,
       hasMore,
     },
   };

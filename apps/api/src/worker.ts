@@ -1,5 +1,5 @@
 import { Worker } from 'bullmq';
-import { expireWaitlistEntry, notifyNextWaitlistEntry } from './modules/waitlist/index.js';
+import { expireWaitlistEntry, expireStaleWaitlistEntries, notifyNextWaitlistEntry } from './modules/waitlist/index.js';
 import { connectDatabase } from './lib/db.js';
 import { logger } from './lib/logger.js';
 import { redis } from './lib/redis.js';
@@ -10,6 +10,7 @@ import {
   releaseExpiredHolds,
 } from './modules/slots/index.js';
 import { sendEmail, type SendEmailInput } from './modules/notifications/index.js';
+import { isBookingReminderCurrent } from './modules/bookings/bookings.service.js';
 import { runNoShowScoringJob } from './modules/noshow/index.js';
 
 /**
@@ -79,6 +80,8 @@ async function runProcessHoldExpiry(): Promise<void> {
     releasedCount += await releaseExpiredHolds(businessId);
   }
 
+  await expireStaleWaitlistEntries();
+
   if (releasedCount > 0) {
     logger.info({ releasedCount }, 'process-hold-expiry released stale holds');
   }
@@ -106,6 +109,12 @@ async function runSendEmail(jobName: string, payload: unknown): Promise<void> {
     return;
   }
 
+  if (jobName === SEND_REMINDER_EMAIL_JOB) {
+    const reminder = payload as SendEmailInput & { bookingId?: string; slotId?: string; reminderVersion?: number };
+    if (typeof reminder.bookingId !== 'string' || typeof reminder.slotId !== 'string' ||
+        typeof reminder.reminderVersion !== 'number' ||
+        !await isBookingReminderCurrent(reminder.bookingId, reminder.slotId, reminder.reminderVersion)) return;
+  }
   await sendEmail(payload);
 }
 

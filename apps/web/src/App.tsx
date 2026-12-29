@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 
 import { useAuth } from '@/lib/use-auth'
@@ -8,7 +9,6 @@ import { SignupPage } from '@/features/auth/SignupPage'
 import { AcceptInvitePage } from '@/features/auth/AcceptInvitePage'
 import { RequireAuth } from '@/features/auth/RequireAuth'
 import { DashboardLayout } from '@/features/tenants/DashboardLayout'
-import { DashboardOverviewPage } from '@/features/tenants/DashboardOverviewPage'
 import { ServicesPage } from '@/features/tenants/ServicesPage'
 import { StaffPage } from '@/features/tenants/StaffPage'
 import { SchedulePage } from '@/features/bookings/SchedulePage'
@@ -18,10 +18,13 @@ import { MagicLinkManagePage } from '@/features/bookings/MagicLinkManagePage'
 import { StaffBookingsPage } from '@/features/bookings/StaffBookingsPage'
 import { StaffWaitlistPage } from '@/features/bookings/StaffWaitlistPage'
 
+const DashboardOverviewPage = lazy(() => import('@/features/tenants/DashboardOverviewPage').then((m) => ({ default: m.DashboardOverviewPage })))
+
 function App() {
   const { status } = useAuth()
 
   return (
+    <Suspense fallback={<div className="grid min-h-screen place-items-center text-sm text-muted-foreground">Loading page...</div>}>
     <Routes>
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<LoginPage />} />
@@ -53,6 +56,7 @@ function App() {
         }
       />
     </Routes>
+    </Suspense>
   )
 }
 

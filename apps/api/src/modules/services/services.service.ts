@@ -101,7 +101,7 @@ export async function updateService(
       durationMinutes: input.durationMinutes,
       price: input.price,
     },
-    { new: true },
+    { returnDocument: 'after' },
   );
 
   if (!service) {
@@ -180,7 +180,7 @@ export async function deactivateService(
       const service = await ServiceModel.findOneAndUpdate(
         { _id: serviceId, businessId, isActive: true },
         { isActive: false },
-        { session, new: true },
+        { session, returnDocument: 'after' },
       );
 
       result = service
@@ -226,7 +226,7 @@ export async function reactivateService(
   const service = await ServiceModel.findOneAndUpdate(
     { _id: serviceId, businessId, isActive: false },
     { isActive: true },
-    { new: true },
+    { returnDocument: 'after' },
   );
 
   if (!service) {

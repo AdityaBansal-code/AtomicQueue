@@ -137,6 +137,7 @@ export interface ListBusinessesPageParams {
   limit: number;
   /** Decoded/validated cursor from the previous page, if any. */
   cursor?: BusinessCursorKey;
+  direction?: 'forward' | 'backward';
   /**
    * The businessIds eligible to appear (those with >= 1 active service).
    * Resolved by the caller from the `services` module so this function
@@ -150,6 +151,7 @@ export interface ListBusinessesPageResult {
   hasMore: boolean;
   /** (name, id) of the last returned item — the next cursor, or null when !hasMore. */
   nextKey: BusinessCursorKey | null;
+  previousKey: BusinessCursorKey | null;
 }
 
 /**
@@ -166,7 +168,8 @@ export interface ListBusinessesPageResult {
 export async function listBusinessesPage(
   params: ListBusinessesPageParams,
 ): Promise<ListBusinessesPageResult> {
-  const { query, limit, cursor, includeIds } = params;
+  const { query, limit, cursor, includeIds, direction = 'forward' } = params;
+  const backwards = direction === 'backward';
 
   const idObjectIds = includeIds
     .filter((id) => Types.ObjectId.isValid(id))
@@ -174,7 +177,7 @@ export async function listBusinessesPage(
 
   // No business has an active service → nothing to page.
   if (idObjectIds.length === 0) {
-    return { items: [], hasMore: false, nextKey: null };
+    return { items: [], hasMore: false, nextKey: null, previousKey: null };
   }
 
   const filter: Record<string, unknown> = { _id: { $in: idObjectIds } };
@@ -188,21 +191,25 @@ export async function listBusinessesPage(
   // Keyset "seek" past the cursor, matching the (name asc, _id asc) sort:
   // strictly-greater name, or same name with a strictly-greater _id.
   if (cursor) {
+    const comparison = backwards ? '$lt' : '$gt';
     filter.$or = [
-      { name: { $gt: cursor.name } },
-      { name: cursor.name, _id: { $gt: new Types.ObjectId(cursor.id) } },
+      { name: { [comparison]: cursor.name } },
+      { name: cursor.name, _id: { [comparison]: new Types.ObjectId(cursor.id) } },
     ];
   }
 
   // Fetch one extra to know whether another page exists without a count.
   const rows = await BusinessModel.find(filter)
     .select({ _id: 1, name: 1, slug: 1 })
-    .sort({ name: 1, _id: 1 })
+    .sort({ name: backwards ? -1 : 1, _id: backwards ? -1 : 1 })
     .limit(limit + 1)
     .lean();
 
-  const hasMore = rows.length > limit;
-  const page = hasMore ? rows.slice(0, limit) : rows;
+  const extra = rows.length > limit;
+  const page = rows.slice(0, limit);
+  if (backwards) page.reverse();
+  const hasMore = backwards ? Boolean(cursor && page.length) : extra;
+  const hasPrevious = backwards ? extra : Boolean(cursor && page.length);
 
   const items = page.map((business) => ({
     id: String(business._id),
@@ -210,11 +217,14 @@ export async function listBusinessesPage(
     slug: business.slug,
   }));
 
+  const first = page[0];
   const last = page.at(-1);
   const nextKey =
     hasMore && last ? { name: last.name, id: String(last._id) } : null;
+  const previousKey =
+    hasPrevious && first ? { name: first.name, id: String(first._id) } : null;
 
-  return { items, hasMore, nextKey };
+  return { items, hasMore, nextKey, previousKey };
 }
 
 /**
@@ -272,7 +282,7 @@ export async function updateBusiness(
   const business = await BusinessModel.findByIdAndUpdate(
     input.businessId,
     updates,
-    { new: true },
+    { returnDocument: 'after' },
   );
 
   if (!business) {

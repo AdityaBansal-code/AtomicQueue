@@ -45,12 +45,24 @@ app.use(
 );
 app.use('/api', routes);
 
-app.get('/health', (_req, res) => {
+app.get('/health', async (_req, res) => {
   const databaseConnected = isDatabaseConnected();
-
-  res.status(databaseConnected ? 200 : 503).json({
-    status: databaseConnected ? 'ok' : 'degraded',
+  let redisConnected = false;
+  if (redis.status === 'ready') {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      redisConnected = await Promise.race([
+        redis.ping().then((value) => value === 'PONG'),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 1000); }),
+      ]);
+    } catch { redisConnected = false; }
+    finally { if (timer) clearTimeout(timer); }
+  }
+  const ready = databaseConnected && redisConnected;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'degraded',
     database: databaseConnected ? 'connected' : 'disconnected',
+    redis: redisConnected ? 'connected' : 'disconnected',
   });
 });
 
@@ -162,7 +174,7 @@ async function startServer() {
 
   initRealtime(httpServer);
 
-  httpServer.listen(port, () => {
+  httpServer.listen(port, env.BIND_HOST ?? '0.0.0.0', () => {
     logStartupConfig();
     logger.info(`API listening on http://localhost:${port}`);
   });

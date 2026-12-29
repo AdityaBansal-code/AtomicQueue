@@ -325,6 +325,7 @@ function RescheduleDialog({
     <Dialog
       open={open}
       onClose={onClose}
+      closeDisabled={submitting}
       title="Reschedule"
       description={
         slot
@@ -428,6 +429,7 @@ function CancelDialog({
     <Dialog
       open={open}
       onClose={onClose}
+      closeDisabled={submitting}
       title="Cancel this booking?"
       description="This frees the time for someone else and can't be undone."
       footer={

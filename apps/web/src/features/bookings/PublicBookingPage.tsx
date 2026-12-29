@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { CalendarDays, CalendarOff, CheckCircle2, Clock } from 'lucide-react'
 
@@ -48,14 +48,15 @@ interface AvailabilityBucket {
   durationMinutes: number
   total: number
   remaining: number
+  reservedForYou?: boolean
 }
 
 function providerKey(providerId: string, providerType: string): string {
   return `${providerType}:${providerId}`
 }
 
-function bucketKey(b: { providerId: string; datetime: string }): string {
-  return `${b.providerId}@${b.datetime}`
+function bucketKey(b: AvailabilityBucket): string {
+  return `${b.providerType}:${b.providerId}:${b.serviceId}@${b.datetime}`
 }
 
 /**
@@ -81,11 +82,13 @@ export function PublicBookingPage() {
   const [serviceId, setServiceId] = useState('')
   const [providerKeyValue, setProviderKeyValue] = useState('')
 
-  const [buckets, setBuckets] = useState<AvailabilityBucket[] | null>(null)
-  const [bucketsError, setBucketsError] = useState<string | null>(null)
-  const [loadedAvailabilityKey, setLoadedAvailabilityKey] = useState<
-    string | null
-  >(null)
+  const [availability, setAvailability] = useState<{
+    key: string
+    buckets: AvailabilityBucket[] | null
+    error: string | null
+  } | null>(null)
+  const requestRef = useRef<AbortController | null>(null)
+  const refreshRef = useRef<number | null>(null)
 
   const [booking, setBooking] = useState<AvailabilityBucket | null>(null)
   const [waitlistFor, setWaitlistFor] = useState<AvailabilityBucket | null>(null)
@@ -99,14 +102,15 @@ export function PublicBookingPage() {
     [providers, providerKeyValue],
   )
 
-  const availabilityKey = serviceId ? `${serviceId}:${providerKeyValue}` : null
-  if (availabilityKey && loadedAvailabilityKey !== availabilityKey) {
-    setLoadedAvailabilityKey(availabilityKey)
-    setBuckets(null)
-  }
+  const availabilityKey = slug && serviceId ? [slug, serviceId, providerKeyValue, waitlistToken ?? ''].join(':') : null
+  const buckets = availability?.key === availabilityKey ? availability.buckets : null
+  const bucketsError = availability?.key === availabilityKey ? availability.error : null
 
   const loadAvailability = useCallback(async () => {
-    if (!slug || !serviceId) return
+    if (!slug || !serviceId || !availabilityKey) return
+    requestRef.current?.abort()
+    const controller = new AbortController()
+    requestRef.current = controller
     try {
       const params = new URLSearchParams({ serviceId })
       if (selectedProvider) {
@@ -115,75 +119,89 @@ export function PublicBookingPage() {
       }
       const data = await apiFetch<AvailabilityBucket[]>(
         `/businesses/${slug}/availability?${params.toString()}`,
+        { signal: controller.signal, headers: waitlistToken ? { 'x-waitlist-token': waitlistToken } : {} },
       )
-      setBuckets(
-        [...data].sort(
-          (a, b) =>
-            new Date(a.datetime).getTime() - new Date(b.datetime).getTime(),
-        ),
-      )
-      setBucketsError(null)
+      if (controller.signal.aborted) return
+      setAvailability({
+        key: availabilityKey,
+        buckets: [...data].sort((a,b) => new Date(a.datetime).getTime() - new Date(b.datetime).getTime()),
+        error: null,
+      })
     } catch (err) {
-      setBucketsError(
-        err instanceof ApiRequestError
-          ? err.message
-          : 'Could not load availability.',
-      )
+      if (controller.signal.aborted) return
+      setAvailability((prev) => ({
+        key: availabilityKey,
+        buckets: prev?.key === availabilityKey ? prev.buckets : null,
+        error: err instanceof ApiRequestError ? err.message : 'Could not load availability. Retrying shortly.',
+      }))
     }
-  }, [slug, serviceId, selectedProvider])
+  }, [slug, serviceId, selectedProvider, availabilityKey, waitlistToken])
 
   useEffect(() => {
     if (!slug) return
+    const controller = new AbortController()
+    const options = { signal: controller.signal }
     async function load() {
       try {
-        const [businessData, servicesData, providersData] = await Promise.all([
-          apiFetch<PublicBusiness>(`/businesses/${slug}`),
-          apiFetch<PublicService[]>(`/businesses/${slug}/services`),
-          apiFetch<PublicProvider[]>(`/businesses/${slug}/providers`),
+        const [businessData, servicesData, providersData, reservation] = await Promise.all([
+          apiFetch<PublicBusiness>(`/businesses/${slug}`, options),
+          apiFetch<PublicService[]>(`/businesses/${slug}/services`, options),
+          apiFetch<PublicProvider[]>(`/businesses/${slug}/providers`, options),
+          waitlistToken
+            ? apiFetch<AvailabilityBucket[]>(`/businesses/${slug}/availability`, {
+                ...options, headers: { 'x-waitlist-token': waitlistToken },
+              }).catch(() => [])
+            : Promise.resolve([]),
         ])
+        if (controller.signal.aborted) return
+        const reserved = reservation.find((b) => b.reservedForYou)
         setBusiness(businessData)
         setServices(servicesData)
         setProviders(providersData)
-        if (servicesData.length > 0) setServiceId(servicesData[0].id)
+        setServiceId(reserved?.serviceId ?? servicesData[0]?.id ?? '')
+        setProviderKeyValue(reserved ? providerKey(reserved.providerId, reserved.providerType) : '')
+        setSelectedDayKey(reserved ? groupByDay([reserved])[0]?.key ?? null : null)
         setBusinessError(null)
         setNotFound(false)
       } catch (err) {
+        if (controller.signal.aborted) return
         if (err instanceof ApiRequestError && err.status === 404) {
           setNotFound(true)
           return
         }
-        setBusinessError(
-          err instanceof ApiRequestError
-            ? err.message
-            : 'Could not load this business.',
-        )
+        setBusinessError(err instanceof ApiRequestError ? err.message : 'Could not load this business.')
       }
     }
     void load()
-  }, [slug])
+    return () => controller.abort()
+  }, [slug, waitlistToken])
 
-  useEffect(() => {
-    async function run() {
-      await loadAvailability()
-    }
-    void run()
+  const scheduleRefresh = useCallback(() => {
+    if (refreshRef.current !== null) return
+    refreshRef.current = window.setTimeout(() => {
+      refreshRef.current = null
+      void loadAvailability()
+    }, 180)
   }, [loadAvailability])
 
-  // Live: patch the matching bucket's remaining count as claims land
-  // elsewhere — no refetch, no polling.
-  useSlotUpdates((payload) => {
-    if (!('remaining' in payload)) return
-    setBuckets(
-      (current) =>
-        current?.map((b) =>
-          b.providerId === payload.providerId &&
-          b.providerType === payload.providerType &&
-          b.datetime === payload.datetime
-            ? { ...b, remaining: payload.remaining }
-            : b,
-        ) ?? current,
-    )
-  }, slug)
+  useEffect(() => {
+    void loadAvailability()
+    // Worker-side expiry and missed/late socket events reconcile even offline.
+    const refresh = () => { if (!document.hidden) scheduleRefresh() }
+    const timer = window.setInterval(refresh, 8_000)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+      if (refreshRef.current !== null) window.clearTimeout(refreshRef.current)
+      refreshRef.current = null
+      requestRef.current?.abort()
+    }
+  }, [loadAvailability, scheduleRefresh])
+
+  useSlotUpdates(scheduleRefresh, slug, scheduleRefresh)
 
   if (notFound) {
     return (
@@ -203,6 +221,7 @@ export function PublicBookingPage() {
   }
 
   const days = buckets ? groupByDay(buckets) : []
+  const hasReserved = buckets?.some((b) => b.reservedForYou) ?? false
   const activeDayKey =
     selectedDayKey && days.some((d) => d.key === selectedDayKey)
       ? selectedDayKey
@@ -211,13 +230,14 @@ export function PublicBookingPage() {
 
   return (
     <div className="min-h-screen bg-hero-grid">
-      <div className="mx-auto max-w-3xl px-6 py-12">
+      <div className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
         <div className="flex items-center justify-between">
-          <Wordmark />
+          <Link to="/businesses" aria-label="Browse businesses"><Wordmark /></Link>
           <ThemeToggle />
         </div>
 
         <div className="mt-8">
+          <Link to="/businesses" className="text-sm font-medium text-accent-foreground hover:underline">All businesses</Link>
           {!business && !businessError ? (
             <Skeleton className="h-9 w-56" />
           ) : (
@@ -246,7 +266,7 @@ export function PublicBookingPage() {
         {services && services.length > 0 && (
           <div className="mt-6">
             <Card className="overflow-hidden">
-              <div className="grid gap-4 border-b border-border px-6 py-5 sm:grid-cols-2">
+              <div className="grid gap-4 border-b border-border px-4 py-5 sm:grid-cols-2 sm:px-6">
                 <div className="space-y-2">
                   <Label htmlFor="public-service">Service</Label>
                   <Select
@@ -290,6 +310,11 @@ export function PublicBookingPage() {
               </div>
 
               <CardContent className="space-y-5 pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+                  <p className="text-sm font-semibold">Choose an appointment time</p>
+                  <p className="text-xs text-muted-foreground">Your local time. Refreshes automatically.</p>
+                </div>
+                {hasReserved && <Alert>One of these appointments is reserved for you. Choose the highlighted time before the reservation expires.</Alert>}
                 {bucketsError && (
                   <Alert variant="destructive">{bucketsError}</Alert>
                 )}
@@ -327,7 +352,9 @@ export function PublicBookingPage() {
                     >
                       {days.map((day, i) => {
                         const isActive = day.key === activeDayKey
-                        const [weekday, ...rest] = day.label.split(', ')
+                        const date = new Date(day.items[0].datetime)
+                        const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' }).format(date)
+                        const dayMonth = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).format(date)
                         return (
                           <button
                             key={day.key}
@@ -375,7 +402,7 @@ export function PublicBookingPage() {
                               {weekday}
                             </span>
                             <span className="font-semibold leading-none">
-                              {rest.join(', ') || day.label}
+                              {dayMonth}
                             </span>
                           </button>
                         )
@@ -385,6 +412,20 @@ export function PublicBookingPage() {
                     {activeDay && (
                       <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
                         {activeDay.items.map((bucket) => {
+                          // With "Any provider" the same start time can exist
+                          // under several providers — label those so the
+                          // buttons aren't indistinguishable duplicates.
+                          const sameTime = activeDay.items.filter(
+                            (b) => b.datetime === bucket.datetime,
+                          ).length
+                          const providerName =
+                            sameTime > 1
+                              ? providers?.find(
+                                  (p) =>
+                                    p.providerId === bucket.providerId &&
+                                    p.providerType === bucket.providerType,
+                                )?.name
+                              : undefined
                           const full = bucket.remaining === 0
                           const multi = bucket.total > 1
                           // Only surface a capacity badge when it's actually
@@ -397,6 +438,7 @@ export function PublicBookingPage() {
                             <button
                               key={bucketKey(bucket)}
                               type="button"
+                              aria-label={formatTime(bucket.datetime) + (providerName ? ' '+providerName : '') + (bucket.reservedForYou ? ' reserved for you' : full ? ' join waitlist' : ' available')}
                               onClick={() =>
                                 full
                                   ? setWaitlistFor(bucket)
@@ -406,16 +448,22 @@ export function PublicBookingPage() {
                                 'flex flex-col items-center gap-1 rounded-md border px-2 py-2.5 text-sm font-medium transition-all',
                                 full
                                   ? 'border-border bg-secondary/40 text-muted-foreground hover:border-primary/30'
-                                  : 'border-input bg-card hover:-translate-y-0.5 hover:border-primary hover:bg-accent hover:shadow-sm',
+                                  : bucket.reservedForYou ? 'border-primary bg-accent font-semibold' : 'border-input bg-card hover:border-primary hover:bg-accent hover:shadow-sm',
                               )}
                             >
                               {formatTime(bucket.datetime)}
+                              {providerName && (
+                                <span className="max-w-full truncate text-[0.6875rem] font-normal text-muted-foreground">
+                                  {providerName}
+                                </span>
+                              )}
+                              {bucket.reservedForYou && <Badge className="px-1.5 py-0 text-[0.6875rem]">For you</Badge>}
                               {full && (
                                 <Badge
                                   variant="destructive"
                                   className="px-1.5 py-0 text-[0.6875rem]"
                                 >
-                                  full
+                                  waitlist
                                 </Badge>
                               )}
                               {scarce && (
@@ -611,6 +659,7 @@ function BookingDialog({
     <Dialog
       open
       onClose={onClose}
+      closeDisabled={step === 'submitting'}
       title={step === 'done' ? 'Booking confirmed' : 'Confirm your booking'}
       description={step === 'done' ? undefined : when}
       footer={
@@ -618,7 +667,7 @@ function BookingDialog({
           <Button onClick={onClose}>Done</Button>
         ) : (
           <>
-            <Button variant="outline" onClick={onClose}>
+            <Button variant="outline" onClick={onClose} disabled={step === 'submitting'}>
               Cancel
             </Button>
             <Button
@@ -774,14 +823,9 @@ function WaitlistDialog({
     <Dialog
       open
       onClose={onClose}
+      closeDisabled={submitting}
       title="Join the waitlist"
-      description={`${formatTime(bucket.datetime)} · ${new Date(
-        bucket.datetime,
-      ).toLocaleDateString(undefined, {
-        weekday: 'long',
-        month: 'long',
-        day: 'numeric',
-      })} — we'll email you the moment it opens up.`}
+      description={"This time is full. Join the waitlist for this service and provider; an opening may be at a different time."}
       footer={
         done ? (
           <Button onClick={onClose}>Done</Button>

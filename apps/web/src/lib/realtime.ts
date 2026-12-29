@@ -55,21 +55,27 @@ function getSocket(slug?: string): Socket {
 export function useSlotUpdates(
   onUpdate: (payload: SlotUpdatePayload) => void,
   slug?: string,
+  onReconnect?: () => void,
 ): void {
   const handlerRef = useRef(onUpdate)
+  const reconnectRef = useRef(onReconnect)
 
   useEffect(() => {
     handlerRef.current = onUpdate
+    reconnectRef.current = onReconnect
   })
 
   useEffect(() => {
     const socket = getSocket(slug)
     const listener = (payload: SlotUpdatePayload) => handlerRef.current(payload)
 
+    const onConnect = () => reconnectRef.current?.()
     socket.on(SLOT_UPDATED_EVENT, listener)
+    socket.on('connect', onConnect)
 
     return () => {
       socket.off(SLOT_UPDATED_EVENT, listener)
+      socket.off('connect', onConnect)
     }
   }, [slug])
 }

@@ -30,3 +30,26 @@ jobs:
 
       - name: Build
         run: npm run build
+      - name: Start integration databases
+        run: |
+          docker run -d --rm --name aq-ci-mongo -p 127.0.0.1:27020:27017 mongo:7 --replSet aqrs --bind_ip_all
+          docker run -d --rm --name aq-ci-redis -p 127.0.0.1:6381:6379 redis:7-alpine
+          for i in $(seq 1 30); do
+            if docker exec aq-ci-mongo mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' ; then break; fi
+            sleep 1
+          done
+          docker exec aq-ci-mongo mongosh --quiet --eval "rs.initiate({_id:'aqrs',members:[{_id:0,host:'localhost:27017'}]})"
+          for i in $(seq 1 30); do
+            if docker exec aq-ci-mongo mongosh --quiet --eval 'if (!db.hello().isWritablePrimary) quit(1)' ; then break; fi
+            sleep 1
+          done
+
+      - name: Booking integration tests
+        env:
+          NODE_ENV: test
+          MONGODB_URI: mongodb://127.0.0.1:27020/atomicqueue_test_ci?replicaSet=aqrs&directConnection=true
+          REDIS_URL: redis://127.0.0.1:6381/0
+          FRONTEND_URL: http://127.0.0.1:8020
+          SESSION_COOKIE_SECRET: local-ci-only-session-secret
+          DOTENV_CONFIG_PATH: /tmp/atomicqueue-no-dotenv
+        run: npm run test --workspace=@queueless/api

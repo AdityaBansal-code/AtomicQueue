@@ -32,7 +32,10 @@ export const getPublicAvailability = asyncHandler<{ slug: string }>(async (req, 
     });
   }
 
+  const token = req.get('x-waitlist-token');
+  res.set('Cache-Control', 'private, no-store');
   const buckets = await getPublicAvailabilityBuckets(business.id, {
+    waitlistToken: token && token.length <= 128 ? token : undefined,
     serviceId:
       typeof req.query.serviceId === 'string'
         ? req.query.serviceId

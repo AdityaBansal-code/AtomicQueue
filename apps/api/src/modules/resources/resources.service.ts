@@ -137,7 +137,7 @@ export async function updateResource(
     },
     updates,
     {
-      new: true,
+      returnDocument: 'after',
     },
   );
 
@@ -209,7 +209,7 @@ export async function retireResource(
       const resource = await ResourceModel.findOneAndUpdate(
         { _id: resourceId, businessId, status: 'active' },
         { status: 'removed' },
-        { session, new: true },
+        { session, returnDocument: 'after' },
       );
 
       result = resource ? toResource(resource) : null;
@@ -248,7 +248,7 @@ export async function reactivateResource(
   const resource = await ResourceModel.findOneAndUpdate(
     { _id: resourceId, businessId, status: 'removed' },
     { status: 'active' },
-    { new: true },
+    { returnDocument: 'after' },
   );
 
   if (!resource) {

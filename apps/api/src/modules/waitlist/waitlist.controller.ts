@@ -12,7 +12,7 @@ export const joinWaitlistSchema = z.object({
   desiredProviderId: z.string().trim().min(1).optional(),
   customer: z.object({
     name: z.string().trim().min(1, 'Name is required.'),
-    contact: z.string().trim().min(1, 'Contact is required.'),
+    contact: z.string().trim().email('A valid email is required for waitlist notifications.'),
   }),
 });
 

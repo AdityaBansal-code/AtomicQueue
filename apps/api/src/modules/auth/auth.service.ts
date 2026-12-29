@@ -479,7 +479,7 @@ export async function setStaffStatus(
   const user = await UserModel.findOneAndUpdate(
     { _id: userId, businessId, role: 'staff', status: fromStatus },
     { $set: update },
-    { session, new: true },
+    { session, returnDocument: 'after' },
   );
 
   if (!user) {

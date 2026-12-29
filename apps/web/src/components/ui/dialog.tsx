@@ -21,6 +21,7 @@ export function Dialog({
   children,
   footer,
   className,
+  closeDisabled = false,
 }: {
   open: boolean
   onClose: () => void
@@ -29,8 +30,11 @@ export function Dialog({
   children?: ReactNode
   footer?: ReactNode
   className?: string
+  closeDisabled?: boolean
 }) {
   const panelRef = useRef<HTMLDivElement>(null)
+  const closeRef = useRef({ onClose, closeDisabled })
+  useEffect(() => { closeRef.current = { onClose, closeDisabled } }, [onClose, closeDisabled])
 
   useEffect(() => {
     if (!open) return
@@ -46,7 +50,7 @@ export function Dialog({
 
     function onKey(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        onClose()
+        if (!closeRef.current.closeDisabled) closeRef.current.onClose()
         return
       }
 
@@ -87,14 +91,14 @@ export function Dialog({
       document.body.style.overflow = prevOverflow
       previouslyFocused?.focus()
     }
-  }, [open, onClose])
+  }, [open])
 
   if (!open) return null
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-foreground/40 p-4 pt-[10vh] animate-overlay-in"
-      onMouseDown={onClose}
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-foreground/40 p-3 pt-[4vh] sm:p-4 sm:pt-[10vh] animate-overlay-in"
+      onMouseDown={closeDisabled ? undefined : onClose}
     >
       <div
         ref={panelRef}
@@ -108,7 +112,7 @@ export function Dialog({
         )}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-border px-4 py-4 sm:px-6">
           <div className="space-y-1">
             <h2 className="text-base font-semibold leading-none tracking-tight">
               {title}
@@ -120,6 +124,7 @@ export function Dialog({
           <button
             type="button"
             onClick={onClose}
+            disabled={closeDisabled}
             aria-label="Close"
             className="-mr-1 -mt-1 rounded-md p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
           >
@@ -127,10 +132,10 @@ export function Dialog({
           </button>
         </div>
 
-        <div className="px-6 py-5">{children}</div>
+        <div className="px-4 py-5 sm:px-6">{children}</div>
 
         {footer && (
-          <div className="flex justify-end gap-2 border-t border-border px-6 py-4">
+          <div className="flex justify-end gap-2 border-t border-border px-4 py-4 sm:px-6">
             {footer}
           </div>
         )}

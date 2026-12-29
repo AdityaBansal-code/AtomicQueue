@@ -26,6 +26,7 @@ export {
   emitBookingConfirmationUpdate,
   reserveSlotForWaitlist,
   releaseWaitlistReservation,
+  hasActiveWaitlistHold,
   type GenerateSlotsOptions,
   type GenerateSlotsResult,
   type ListSlotsFilter,

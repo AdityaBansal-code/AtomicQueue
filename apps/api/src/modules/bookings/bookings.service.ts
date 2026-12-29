@@ -27,7 +27,6 @@ import { notifyNextWaitlistEntry } from '../waitlist/index.js';
 
 import { BookingModel } from './bookings.model.js';
 
-const HOLD_TTL_SECONDS = 300;
 /**
  * The magic-link credential's own lifetime — a fixed application
  * constant (architecture doc §9a), NOT `Business.cancellationCutoffMinutes`.
@@ -59,6 +58,8 @@ function enqueueBookingEmails(params: {
   bookingId: string;
   accessToken?: string;
   slotDatetime?: Date | string;
+  slotId?: string;
+  reminderVersion?: number;
 }): void {
   if (params.contactType !== 'email') return;
 
@@ -93,13 +94,16 @@ function enqueueBookingEmails(params: {
 
   // Reminders only make sense for a booking that still has a future
   // appointment — i.e. confirmation / reschedule, not cancellation.
-  if (params.kind !== 'cancellation' && params.slotDatetime) {
+  if (params.kind !== 'cancellation' && params.slotDatetime && params.slotId && params.reminderVersion !== undefined) {
     const appointment = new Date(params.slotDatetime).getTime();
     for (const offset of REMINDER_OFFSETS_MS) {
       const sendAt = new Date(appointment - offset);
       if (sendAt.getTime() <= Date.now()) continue; // window already passed
       void enqueueReminderEmail(
         {
+          bookingId: params.bookingId,
+          slotId: params.slotId,
+          reminderVersion: params.reminderVersion,
           to: params.contact,
           subject: 'Appointment reminder',
           text: `Reminder: your appointment is coming up.\n\nManage it: ${manageUrl}`,
@@ -221,86 +225,49 @@ async function claimAndHold(
 ): Promise<{
   slotId: string;
   holdVersion: string;
+  heldUntil: Date;
 }> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const session = await mongoose.startSession();
     let claim: Awaited<ReturnType<typeof claimSlot>> | undefined;
-    
+    let previousHold: Awaited<ReturnType<typeof releaseExistingHoldForSession>> = null;
+    const rejectedClaim = new Error('CLAIM_REJECTED');
     try {
       await session.withTransaction(async () => {
-        await releaseExistingHoldForSession(
-          input.businessId,
-          input.sessionId,
-          session,
-        );
-
-        claim = await claimSlot(
-          input.businessId,
-          input.providerId,
-          input.providerType,
-          input.serviceId,
-          input.datetime,
-          input.sessionId,
-          input.waitlistToken,
-          session,
-        );
+        previousHold = await releaseExistingHoldForSession(input.businessId, input.sessionId, session);
+        claim = await claimSlot(input.businessId, input.providerId, input.providerType, input.serviceId,
+          input.datetime, input.sessionId, input.waitlistToken, session);
+        if (!claim.ok) throw rejectedClaim;
       });
     } catch (error: unknown) {
-      await session.endSession();
-      if (typeof error === 'object' && error !== null && 'code' in error && (error as any).code === 11000) {
-        throw new AppError(
-          409,
-          'SLOT_NOT_AVAILABLE',
-          'Another slot was held concurrently by this session.',
-        );
+      if (error !== rejectedClaim) {
+        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 11000) {
+          throw new AppError(409, 'SLOT_NOT_AVAILABLE', 'Another slot was held concurrently by this session.');
+        }
+        throw error;
       }
-      throw error;
+      previousHold = null; // the transaction rolled back
+    } finally {
+      await session.endSession();
     }
-    await session.endSession();
-
-    if (!claim) {
-      throw new Error('Transaction succeeded but claim was not set');
-    }
-
+    if (!claim) throw new Error('Transaction completed without a claim');
     if (claim.ok) {
-      return {
-        slotId: claim.slotId,
-        holdVersion: claim.holdVersion,
-      };
+      const { emitSlotUpdate } = await import('../realtime/index.js');
+      if (previousHold) {
+        const previous = previousHold as { slotId: string };
+        emitSlotUpdate(input.businessId, { slotId: previous.slotId, status: 'available' });
+        if (previous.slotId !== claim.slotId) void notifyNextWaitlistEntry(input.businessId, previous.slotId);
+      }
+      emitSlotUpdate(input.businessId, { slotId: claim.slotId, status: 'held' });
+      return { slotId: claim.slotId, holdVersion: claim.holdVersion, heldUntil: claim.heldUntil };
     }
-
-    if (claim.error === 'SLOT_NOT_AVAILABLE') {
-      throw new AppError(
-        409,
-        'SLOT_NOT_AVAILABLE',
-        'The selected slot is no longer available.',
-      );
+    if (claim.error === 'SLOT_NOT_AVAILABLE' || (claim.heldUntil && claim.heldUntil >= new Date())) {
+      throw new AppError(409, 'SLOT_NOT_AVAILABLE', 'The selected slot is no longer available.');
     }
-
-    /*
-     * SLOT_HELD:
-     *
-     * We only release the Mongo hold if the heldUntil date is in the past.
-     */
-    const heldUntil = claim.heldUntil;
-    if (heldUntil && heldUntil >= new Date()) {
-      throw new AppError(
-        409,
-        'SLOT_NOT_AVAILABLE',
-        'The selected slot is no longer available.',
-      );
+    // Lazy expiry uses the fencing token so a newer hold cannot be released.
+    if (await releaseHeldSlot(claim.slotId, claim.holdVersion)) {
+      void notifyNextWaitlistEntry(input.businessId, claim.slotId);
     }
-
-    await releaseHeldSlot(
-      claim.slotId,
-      claim.holdVersion,
-    );
-
-    // This slot just came back to 'available' via the stale-hold lazy
-    // release — the "trigger on slot release" the waitlist module
-    // needs (architecture doc §6/§13a). Best-effort, fire-and-forget:
-    // never blocks or delays this loop's claim retry.
-    void notifyNextWaitlistEntry(input.businessId, claim.slotId);
   }
 
   throw new AppError(
@@ -410,6 +377,8 @@ async function finalizeConfirmation(
       bookingId,
       accessToken: rawAccessToken,
       slotDatetime: input.datetime,
+      slotId,
+      reminderVersion: 0,
     });
 
     return { bookingId, accessToken: rawAccessToken };
@@ -463,7 +432,7 @@ export interface HoldSlotForCustomerResult {
 export async function holdSlotForCustomer(
   input: HoldSlotForCustomerInput,
 ): Promise<HoldSlotForCustomerResult> {
-  await claimAndHold({
+  const claim = await claimAndHold({
     ...input,
     // claimAndHold only reads the slot-identifying tuple + sessionId.
     customer: { name: '', contactType: 'email', contact: '' },
@@ -471,7 +440,7 @@ export async function holdSlotForCustomer(
   });
 
   return {
-    heldUntil: new Date(Date.now() + HOLD_TTL_SECONDS * 1000).toISOString(),
+    heldUntil: claim.heldUntil.toISOString(),
   };
 }
 
@@ -538,42 +507,37 @@ export async function createWalkInBooking(
     );
   }
 
-  const confirmedSlot = await confirmAvailableSlot(
-    input.businessId,
-    input.providerId,
-    input.providerType,
-    input.serviceId,
-    parsedDatetime,
-  );
-
-  if (!confirmedSlot) {
-    throw new AppError(
-      409,
-      'SLOT_NOT_AVAILABLE',
-      'The selected slot is no longer available.',
-    );
+  const session = await mongoose.startSession();
+  let bookingId: string;
+  try {
+    bookingId = await session.withTransaction(async () => {
+      const confirmedSlot = await confirmAvailableSlot(input.businessId, input.providerId,
+        input.providerType, input.serviceId, parsedDatetime, session);
+      if (!confirmedSlot) {
+        throw new AppError(409, 'SLOT_NOT_AVAILABLE', 'The selected slot is no longer available.');
+      }
+      const [booking] = await BookingModel.create([{
+        businessId: input.businessId,
+        slotId: confirmedSlot.slotId,
+        customer: { name: input.customer.name.trim(), contactType: input.customer.contactType,
+          contact: normalizeContact(input.customer.contactType, input.customer.contact) },
+        createdBy: input.createdBy,
+        status: 'confirmed',
+        accessTokenExpiresAt: null,
+        noShowRiskNote: null,
+        cancelledAt: null,
+      }], { session });
+      return String(booking._id);
+    });
+  } finally {
+    await session.endSession();
   }
-
-  const booking = await BookingModel.create({
-    businessId: input.businessId,
-    slotId: confirmedSlot.slotId,
-    customer: {
-      name: input.customer.name.trim(),
-      contactType: input.customer.contactType,
-      contact: normalizeContact(
-        input.customer.contactType,
-        input.customer.contact,
-      ),
-    },
-    createdBy: input.createdBy,
-    status: 'confirmed',
-    accessTokenHash: undefined,
-    accessTokenExpiresAt: null,
-    noShowRiskNote: null,
-    cancelledAt: null,
-  });
-
-  const bookingId = String(booking._id);
+  // Realtime availability cannot roll back a booking that committed.
+  try {
+    await emitBookingConfirmationUpdate(input.businessId, input.providerId, input.providerType, input.serviceId, parsedDatetime);
+  } catch (error) {
+    logger.warn({ err: error, bookingId }, 'walk-in availability update failed after commit');
+  }
 
   /*
    * A walk-in is a confirmed Booking too, so it gets scored the same
@@ -656,7 +620,7 @@ export async function cancelBooking(
       },
       {
         session,
-        new: false,
+        returnDocument: 'before',
       },
     )
       .select({ _id: 1, slotId: 1 })
@@ -775,7 +739,7 @@ export async function updateBookingOutcome(
       },
     },
     {
-      new: true,
+      returnDocument: 'after',
     },
   )
     .select({ _id: 1, status: 1 })
@@ -849,6 +813,7 @@ export async function rescheduleBooking(
   async (): Promise<
     RescheduleBookingResult & {
       customer: { contactType: ContactType; contact: string };
+      reminderVersion: number;
     }
   > => {
     const booking = await BookingModel.findOne({
@@ -915,13 +880,14 @@ export async function rescheduleBooking(
       },
       {
         $set: bookingUpdate,
+        $inc: { reminderVersion: 1 },
       },
       {
         session,
-        new: true,
+        returnDocument: 'after',
       },
     )
-      .select({ _id: 1 })
+      .select({ _id: 1, reminderVersion: 1 })
       .lean();
 
     if (!updatedBooking) {
@@ -937,6 +903,7 @@ export async function rescheduleBooking(
       oldSlotId,
       newSlotId: slotResult.newSlotId,
       datetime: slotResult.newDatetime.toISOString(),
+      reminderVersion: updatedBooking.reminderVersion,
       customer: {
         contactType: booking.customer.contactType,
         contact: booking.customer.contact,
@@ -988,6 +955,8 @@ export async function rescheduleBooking(
       contact: rescheduledCustomer.contact,
       bookingId: result.bookingId,
       slotDatetime: result.datetime,
+      slotId: result.newSlotId,
+      reminderVersion: result.reminderVersion,
     });
 
     // Strip the internal `customer` field — responses are an explicit
@@ -1096,6 +1065,23 @@ export async function getBookingForCustomer(
     slot,
     businessSlug: business?.slug ?? null,
   };
+}
+
+/**
+ * Old queued reminders are safe to skip after a cancellation/reschedule.
+ * The version also distinguishes a later booking moved back to the same slot.
+ */
+export async function isBookingReminderCurrent(
+  bookingId: string, slotId: string, reminderVersion: number,
+): Promise<boolean> {
+  if (!mongoose.isValidObjectId(bookingId) || !mongoose.isValidObjectId(slotId) ||
+      !Number.isInteger(reminderVersion) || reminderVersion < 0) return false;
+  const booking = await BookingModel.findOne({
+    _id: bookingId, status: 'confirmed', slotId, reminderVersion,
+  }).select({ businessId: 1 }).lean();
+  if (!booking) return false;
+  const slot = await getSlotById(booking.businessId, slotId);
+  return !!slot && slot.status === 'confirmed' && new Date(slot.datetime).getTime() > Date.now();
 }
 
 export interface BookingScoringContext {
@@ -1227,7 +1213,7 @@ export async function persistNoShowRiskNote(
   const updated = await BookingModel.findOneAndUpdate(
     { _id: bookingId, noShowRiskNote: null },
     { $set: { noShowRiskNote: note } },
-    { new: false },
+    { returnDocument: 'before' },
   )
     .select({ _id: 1 })
     .lean();

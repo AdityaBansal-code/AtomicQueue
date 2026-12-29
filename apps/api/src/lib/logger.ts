@@ -11,6 +11,7 @@ export const logger = pino({
     paths: [
       'req.headers.cookie',
       'req.headers.authorization',
+      'req.headers["x-waitlist-token"]',
       'res.headers["set-cookie"]',
     ],
     censor: '[redacted]',

@@ -10,29 +10,81 @@ import { BookingModel } from './modules/bookings/bookings.model.js';
 import { claimSlot, releaseExistingHoldForSession, confirmHeldSlot } from './modules/slots/slots.service.js';
 import { confirmBooking } from './modules/bookings/bookings.service.js';
 import authRoutes from './modules/auth/auth.routes.js';
+import publicBusinessRoutes from './modules/tenants/publicBusiness.routes.js';
+import { BusinessModel } from './modules/tenants/tenants.model.js';
 import { redis } from './lib/redis.js';
+import { jobsQueue, queueConnection } from './lib/queue.js';
+import { randomInt } from 'node:crypto';
 
 describe('Integration Tests', () => {
   let app: express.Application;
 
   before(async () => {
+    assert.equal(process.env.NODE_ENV, 'test');
+    assert.match(process.env.MONGODB_URI ?? '', /^mongodb:\/\/(?:localhost|127\.0\.0\.1):\d+\/atomicqueue_test/i);
+    assert.match(process.env.REDIS_URL ?? '', /^redis:\/\/(?:localhost|127\.0\.0\.1):\d+(?:\/\d+)?$/);
     await connectDatabase();
+    await Promise.all([SlotModel.init(), BookingModel.init(), ServiceModel.init()]);
     app = express();
     app.set('trust proxy', 2);
     app.use(express.json());
     app.post('/debug-ip', (req, res) => { res.json({ ip: req.ip, ips: req.ips }); });
     app.use('/auth', authRoutes);
+    app.use(publicBusinessRoutes);
   });
 
   after(async () => {
+    await jobsQueue.close();
+    queueConnection.disconnect();
     await mongoose.connection.close();
     redis.disconnect();
   });
 
+  test('Directory cursor pages are bounded, searchable and reversible with stable duplicate names', async () => {
+    const owners = Array.from({ length: 9 }, (_, i) => ({
+      name: `Test Directory ${i < 2 ? 'A' : String(i)}`,
+      slug: `directory-test-${i}-${new mongoose.Types.ObjectId()}`,
+      ownerId: new mongoose.Types.ObjectId().toString(),
+      timezone: 'UTC',
+      cancellationCutoffMinutes: 60,
+    }));
+    const businesses = await BusinessModel.insertMany(owners);
+    await ServiceModel.insertMany(businesses.slice(0, 8).map((business) => ({
+      businessId: String(business._id), name: 'Consultation', durationMinutes: 30, price: 0, isActive: true,
+    })));
+    const page = async (query: Record<string,string>) =>
+      request(app).get('/businesses').query({ q: 'Test Directory', limit: '3', ...query });
+    const first = await page({});
+    assert.equal(first.status, 200);
+    assert.equal(first.body.data.length, 3);
+    assert.equal(first.body.pagination.previousCursor, null);
+    assert.ok(first.body.pagination.nextCursor);
+    const second = await page({ cursor: first.body.pagination.nextCursor });
+    assert.equal(second.body.data.length, 3);
+    assert.ok(second.body.pagination.previousCursor);
+    const last = await page({ cursor: second.body.pagination.nextCursor });
+    assert.equal(last.body.data.length, 2);
+    assert.equal(last.body.pagination.nextCursor, null);
+    assert.equal(new Set([...first.body.data, ...second.body.data, ...last.body.data].map(x => x.id)).size, 8);
+    assert.equal(last.body.data.some((row: { slug: string }) => row.slug === businesses[8].slug), false);
+    const backwards = await page({ before: last.body.pagination.previousCursor });
+    assert.deepEqual(backwards.body.data, second.body.data);
+    const backToFirst = await page({ before: backwards.body.pagination.previousCursor });
+    assert.deepEqual(backToFirst.body.data, first.body.data);
+    const invalid = await page({ cursor: first.body.pagination.nextCursor, before: first.body.pagination.nextCursor });
+    assert.equal(invalid.status, 400);
+    const literal = await page({ q: '.*' });
+    assert.equal(literal.body.data.length, 0);
+    const exact = await page({ q: 'Test Directory A' });
+    assert.equal(exact.body.data.length, 2);
+    assert.equal(exact.body.pagination.hasMore, false);
+  });
+
   test('Auth rate limiting', async (t) => {
     // Generate unique IPs for the test
-    const ipA = '192.168.1.100';
-    const ipB = '192.168.1.101';
+    const subnet = randomInt(1, 254);
+    const ipA = '10.'+subnet+'.1.'+randomInt(1, 250);
+    const ipB = '10.'+subnet+'.2.'+randomInt(1, 250);
     
     const resDebug = await request(app).post('/debug-ip').set('X-Forwarded-For', ipA);
     console.log('IP Debug:', resDebug.body);
@@ -67,7 +119,7 @@ describe('Integration Tests', () => {
     const businessId = new mongoose.Types.ObjectId().toString();
     const providerId = new mongoose.Types.ObjectId().toString();
     const serviceId = new mongoose.Types.ObjectId().toString();
-    const datetime = new Date();
+    const datetime = new Date(Date.now() + 3_600_000);
     
     await ServiceModel.create({
       _id: serviceId,
@@ -107,7 +159,7 @@ describe('Integration Tests', () => {
     const businessId = new mongoose.Types.ObjectId().toString();
     const providerId = new mongoose.Types.ObjectId().toString();
     const serviceId = new mongoose.Types.ObjectId().toString();
-    const datetime = new Date();
+    const datetime = new Date(Date.now() + 3_600_000);
     
     await ServiceModel.create({
       _id: serviceId,
@@ -162,11 +214,11 @@ describe('Integration Tests', () => {
     const businessId = new mongoose.Types.ObjectId().toString();
     const providerId = new mongoose.Types.ObjectId().toString();
     const serviceId = new mongoose.Types.ObjectId().toString();
-    const datetime = new Date();
+    const datetime = new Date(Date.now() + 3_600_000);
     const holdVersion = new mongoose.Types.ObjectId().toString();
     
     const slot = await SlotModel.create({
-      businessId, providerId, providerType: 'staff', serviceId, datetime, durationMinutes: 30, unitIndex: 0, status: 'held', holdVersion, heldBySessionId: 'session'
+      businessId, providerId, providerType: 'staff', serviceId, datetime, durationMinutes: 30, unitIndex: 0, status: 'held', holdVersion, heldUntil: new Date(Date.now()+300_000), heldBySessionId: 'session'
     });
 
     const [conf1, conf2] = await Promise.allSettled([

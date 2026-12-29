@@ -49,7 +49,9 @@ export type AvailabilityWriteError =
   | 'PROVIDER_NOT_FOUND'
   | 'PROVIDER_REMOVED'
   | 'PROVIDER_INELIGIBLE'
-  | 'AVAILABILITY_NOT_FOUND';
+  | 'AVAILABILITY_NOT_FOUND'
+  | 'INVALID_WINDOW'
+  | 'WINDOW_OVERLAP';
 
 /**
  * Discriminated result for write paths that validate a referenced
@@ -127,6 +129,36 @@ function isValidAvailabilityId(id: string): boolean {
   return Types.ObjectId.isValid(id);
 }
 
+function windowsOverlap(a: WeeklyAvailabilityWindow, b: WeeklyAvailabilityWindow): boolean {
+  return a.dayOfWeek === b.dayOfWeek && a.startTime < b.endTime && b.startTime < a.endTime;
+}
+
+async function validateProviderWindows(
+  businessId: string,
+  providerId: string,
+  providerType: ProviderType,
+  windows: WeeklyAvailabilityWindow[],
+  excludeId?: string,
+): Promise<'INVALID_WINDOW' | 'WINDOW_OVERLAP' | null> {
+  const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+  // Half-open windows require start < end; a window cannot cross midnight.
+  for (const w of windows) {
+    if (!Number.isInteger(w.dayOfWeek) || w.dayOfWeek < 0 || w.dayOfWeek > 6 ||
+        !time.test(w.startTime) || !time.test(w.endTime) || w.startTime >= w.endTime) return 'INVALID_WINDOW';
+  }
+  for (let i = 0; i < windows.length; i++) {
+    if (windows.slice(i + 1).some((w) => windowsOverlap(windows[i], w))) return 'WINDOW_OVERLAP';
+  }
+  const existing = await ProviderAvailabilityModel.find({
+    businessId, providerId, providerType,
+    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+  }).select({ weeklyWindows: 1 }).lean();
+  if (existing.some((row) => row.weeklyWindows.some((w) => windows.some((v) => windowsOverlap(w, v))))) {
+    return 'WINDOW_OVERLAP';
+  }
+  return null;
+}
+
 /**
  * Creates a provider availability row for a business.
  *
@@ -155,6 +187,9 @@ export async function createAvailability(
   if (serviceError) {
     return { ok: false, error: serviceError };
   }
+
+  const windowError = await validateProviderWindows(input.businessId, input.providerId, input.providerType, input.weeklyWindows);
+  if (windowError) return { ok: false, error: windowError };
 
   const availability = await ProviderAvailabilityModel.create({
     businessId: input.businessId,
@@ -189,7 +224,7 @@ export async function getAvailability(
     query.serviceId = filter.serviceId;
   }
 
-  const rows = await ProviderAvailabilityModel.find(query);
+  const rows = await ProviderAvailabilityModel.find(query).sort({ _id: 1 });
 
   return rows.map(toProviderAvailability);
 }
@@ -261,6 +296,12 @@ export async function updateAvailability(
     }
   }
 
+  const current = await ProviderAvailabilityModel.findOne({ _id: input.availabilityId, businessId: input.businessId }).lean();
+  if (!current) return { ok: false, error: 'AVAILABILITY_NOT_FOUND' };
+  const windowError = await validateProviderWindows(input.businessId, current.providerId, current.providerType,
+    input.weeklyWindows ?? current.weeklyWindows, input.availabilityId);
+  if (windowError) return { ok: false, error: windowError };
+
   const updates: Record<string, unknown> = {};
 
   if (input.serviceId !== undefined) {
@@ -278,7 +319,7 @@ export async function updateAvailability(
     },
     updates,
     {
-      new: true,
+      returnDocument: 'after',
     },
   );
 
