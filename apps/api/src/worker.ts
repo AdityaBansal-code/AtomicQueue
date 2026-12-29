@@ -12,6 +12,7 @@ import {
 import { sendEmail, type SendEmailInput } from './modules/notifications/index.js';
 import { isBookingReminderCurrent } from './modules/bookings/bookings.service.js';
 import { runNoShowScoringJob } from './modules/noshow/index.js';
+import { GENERATE_WEEKLY_SLOTS_JOB, registerRollingSlotGeneration, runRollingSlotGeneration } from './rolling-slot-generation.js';
 
 /**
  * Standalone worker process — separate from the API server (`server.ts`)
@@ -19,7 +20,6 @@ import { runNoShowScoringJob } from './modules/noshow/index.js';
  * `npm run worker` alongside `npm run dev`.
  */
 
-const GENERATE_WEEKLY_SLOTS_JOB = 'generate-weekly-slots';
 const WAITLIST_EXPIRE_CHECK_JOB = 'waitlist-expire-check';
 /** Same literal `notifications.service.ts` enqueues onto — see that file's comment on why this isn't a shared constant. */
 const PROCESS_HOLD_EXPIRY_JOB = 'process-hold-expiry';
@@ -39,15 +39,12 @@ const SCORE_NO_SHOW_RISK_JOB = 'score-no-show-risk';
  * business's slots or double-generates anything on retry.
  */
 async function runGenerateWeeklySlots(): Promise<void> {
-  const businessIds = await listBusinessIds();
-
-  for (const businessId of businessIds) {
-    const result = await generateWeeklySlots(businessId);
-    logger.info(
-      { businessId, ...result },
-      'generate-weekly-slots ran for business',
-    );
-  }
+  await runRollingSlotGeneration(
+    await listBusinessIds(),
+    generateWeeklySlots,
+    (businessId, result) => logger.info({ businessId, ...result }, 'generate-weekly-slots ran for business'),
+    (businessId, error) => logger.warn({ businessId, errorType: error instanceof Error ? error.name : 'unknown' }, 'slot generation failed for business'),
+  );
 }
 
 /**
@@ -198,13 +195,7 @@ async function startWorker() {
   // Registers the recurring schedules — idempotent (upsert), so safe to
   // call on every worker boot rather than needing a separate one-time
   // setup step.
-  await jobsQueue.upsertJobScheduler(
-    // Runs once a day to keep generateWeeklySlots's own rolling 7-day
-    // window from ever going stale.
-    GENERATE_WEEKLY_SLOTS_JOB,
-    { pattern: '0 0 * * *' },
-    { name: GENERATE_WEEKLY_SLOTS_JOB },
-  );
+  await registerRollingSlotGeneration(jobsQueue);
 
   await jobsQueue.upsertJobScheduler(
     // Runs every minute — holds have a 5-minute TTL (architecture doc

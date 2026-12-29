@@ -1,7 +1,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
-import { DateTime } from 'luxon';
+import { DateTime, Settings } from 'luxon';
 import { connectDatabase } from './lib/db.js';
 import { redis } from './lib/redis.js';
 import { jobsQueue, queueConnection } from './lib/queue.js';
@@ -139,6 +139,42 @@ describe('Booking invariants (isolated Mongo replica set and Redis)', () => {
     await generateWeeklySlots(f.businessId,{days:2});
     const slots=await SlotModel.find({businessId:f.businessId,providerId:f.providerId}).sort({datetime:1}).lean();
     assert.equal(slots.length,1,'only one non-overlapping appointment unit should exist');
+  });
+
+  test('rolling generation catches up after a new day without duplicating or replacing existing slots', async()=>{
+    const oldNow=Settings.now;
+    const monday=Date.parse('2030-02-13T04:00:00Z');
+    Settings.now=()=>monday;
+    try {
+      const f=await resourceFixture();
+      await BusinessModel.updateOne({_id:f.businessId},{$set:{timezone:'Asia/Kolkata'}});
+      await ProviderAvailabilityModel.create({...f,weeklyWindows:Array.from({length:7},(_,dayOfWeek)=>({dayOfWeek,startTime:'09:00',endTime:'10:00'}))});
+      // Two startup/recurring invocations racing on the same schedule.
+      await Promise.all([generateWeeklySlots(f.businessId),generateWeeklySlots(f.businessId)]);
+      const before=await SlotModel.find({businessId:f.businessId}).sort({datetime:1}).lean();
+      assert.equal(before.length,12); // Today's two starts are already elapsed/equal.
+      assert.ok(before.every(s=>s.datetime.getTime()>monday));
+      assert.equal(before[0].datetime.toISOString(),'2030-02-14T03:30:00.000Z');
+      const [held,confirmed,reserved]=before;
+      await SlotModel.updateOne({_id:held._id},{$set:{status:'held',holdVersion:'fixture-hold',heldBySessionId:'rolling-fixture-session',heldUntil:new Date(monday+60000)}});
+      await SlotModel.updateOne({_id:confirmed._id},{$set:{status:'confirmed'}});
+      await SlotModel.updateOne({_id:reserved._id},{$set:{reservedForWaitlistEntryId:id(),reservedForWaitlistToken:'fixture-reservation'}});
+      Settings.now=()=>monday+86400000;
+      await generateWeeklySlots(f.businessId);
+      const after=await SlotModel.find({businessId:f.businessId}).lean();
+      assert.equal(after.length,14,'only the new horizon day gets two additional units');
+      const previousIds=new Set(before.map(x=>String(x._id)));
+      assert.equal(after.filter(x=>!previousIds.has(String(x._id))).length,2);
+      assert.ok(after.filter(x=>!previousIds.has(String(x._id))).every(x=>x.datetime.getTime()>Settings.now()));
+      assert.equal(after.find(x=>String(x._id)===String(held._id))?.status,'held');
+      assert.equal(after.find(x=>String(x._id)===String(held._id))?.holdVersion,'fixture-hold');
+      assert.equal(after.find(x=>String(x._id)===String(confirmed._id))?.status,'confirmed');
+      assert.equal(after.find(x=>String(x._id)===String(reserved._id))?.reservedForWaitlistToken,'fixture-reservation');
+      await ServiceModel.updateOne({_id:f.serviceId},{$set:{isActive:false}});
+      Settings.now=()=>monday+2*86400000;
+      await generateWeeklySlots(f.businessId);
+      assert.equal(await SlotModel.countDocuments({businessId:f.businessId}),14,'inactive service cannot generate new slots');
+    } finally { Settings.now=oldNow; }
   });
 
   test('public availability hides reserved capacity; token holder sees it',async()=>{

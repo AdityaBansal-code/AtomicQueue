@@ -4,6 +4,14 @@ A multi-tenant appointment booking platform. Customers pick a time slot on a bus
 
 **Live:** https://atomic-queue-web.vercel.app (the deployed demo may lag local changes)
 
+**Try the recruiter demo:** [Browse the three fictional demo businesses](https://atomic-queue-web.vercel.app/businesses?q=Recruiter%20Demo) (no account needed). These are free sample services with a rolling seven-day schedule.
+
+- [Cedar Wellness Studio](https://atomic-queue-web.vercel.app/b/cedar-wellness-recruiter-demo) - a 30-minute consultation, one room.
+- [Northline Learning Lab](https://atomic-queue-web.vercel.app/b/northline-learning-recruiter-demo) - a one-hour tutoring session, one study space.
+- [Slate Meeting Rooms](https://atomic-queue-web.vercel.app/b/slate-meeting-recruiter-demo) - a one-hour booking with two parallel capacity units.
+
+Explore availability and start a hold to experience the five-minute confirmation window without submitting contact information. If completing a demo booking, choose Phone and use a fictional number rather than sending mail to a made-up email address. The public demo uses fictional businesses; no owner credentials are published.
+
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg)
 ![Node.js](https://img.shields.io/badge/Node.js-20%2B-green.svg)
 ![Turborepo](https://img.shields.io/badge/Turborepo-2.x-red.svg)
@@ -30,7 +38,7 @@ A multi-tenant appointment booking platform. Customers pick a time slot on a bus
 - **Waitlist:** customers can join a waitlist for a full slot. When a slot is released, the earliest waiting entry (first come, first served) is notified and the slot is reserved for them.
 - **Real-time availability:** slot changes are pushed to connected clients over Socket.IO, scoped to the business being viewed.
 - **Multi-tenant model:** each business owns its services, providers, resources, availability and slots. Staff accounts have a separate, more limited role from owners.
-- **Background jobs (BullMQ):** weekly slot generation, expiry of stale holds, reminder and notification emails, optional no-show scoring.
+- **Background jobs (BullMQ):** rolling seven-day slot generation catches up at worker startup and daily; expiry of stale holds, reminder and notification emails, optional no-show scoring.
 - **Optional AI no-show risk note:** if a Gemini API key is configured, a background job adds a risk note to bookings. With no key it does nothing.
 - **Email through Resend**, or logged to the console when no key is configured.
 
