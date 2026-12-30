@@ -1,116 +1,249 @@
 # AtomicQueue
 
-A multi-tenant appointment booking platform. Customers pick a time slot on a business's public page and confirm it without creating an account. The backend is designed so that two people cannot end up holding or booking the same slot at the same time.
+**Multi-tenant appointment booking with concurrency-safe slot holds.**
 
-**Live:** https://atomic-queue-web.vercel.app (the deployed demo may lag local changes)
+Customers book appointments without an account. Business owners and staff manage services, providers, resources, schedules, bookings and waitlists. The main problem I wanted to solve was double-booking when multiple customers claim the same time slot. MongoDB handles that decision, not Redis or an external service.
 
-**Try the recruiter demo:** [Browse the three fictional demo businesses](https://atomic-queue-web.vercel.app/businesses?q=Recruiter%20Demo) (no account needed). These are free sample services with a rolling seven-day schedule.
+[**Live application**](https://atomic-queue-web.vercel.app) · [**Recruiter demo**](https://atomic-queue-web.vercel.app/businesses?q=Recruiter%20Demo) · [Source code](https://github.com/AdityaBansal-code/AtomicQueue) · [API health](https://atomicqueue-api.onrender.com/health)
 
-- [Cedar Wellness Studio](https://atomic-queue-web.vercel.app/b/cedar-wellness-recruiter-demo) - a 30-minute consultation, one room.
-- [Northline Learning Lab](https://atomic-queue-web.vercel.app/b/northline-learning-recruiter-demo) - a one-hour tutoring session, one study space.
-- [Slate Meeting Rooms](https://atomic-queue-web.vercel.app/b/slate-meeting-recruiter-demo) - a one-hour booking with two parallel capacity units.
+## Explore the demo
 
-Explore availability and start a hold to experience the five-minute confirmation window without submitting contact information. If completing a demo booking, choose Phone and use a fictional number rather than sending mail to a made-up email address. The public demo uses fictional businesses; no owner credentials are published.
+The public demo includes three fictional businesses with a rolling seven-day schedule. No login is required.
 
-![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg)
-![Node.js](https://img.shields.io/badge/Node.js-20%2B-green.svg)
-![Turborepo](https://img.shields.io/badge/Turborepo-2.x-red.svg)
+| Example | What to explore |
+| --- | --- |
+| [Cedar Wellness Studio](https://atomic-queue-web.vercel.app/b/cedar-wellness-recruiter-demo) | Single-room consultation availability |
+| [Northline Learning Lab](https://atomic-queue-web.vercel.app/b/northline-learning-recruiter-demo) | One-to-one tutoring schedule |
+| [Slate Meeting Rooms](https://atomic-queue-web.vercel.app/b/slate-meeting-recruiter-demo) | A resource with several bookable units |
 
-## Contents
+1. Open a business, select a service and provider, and browse available appointment times.
+2. Select a time to see the five-minute hold countdown. The browser refreshes availability as other users book.
+3. Explore the booking form and the waitlist option when a time is fully booked. To confirm a booking, use the local demo or an approved test fixture rather than entering real contact details in the shared demo.
 
-- [Features](#features)
-- [How double-booking is prevented](#how-double-booking-is-prevented)
-- [Architecture](#architecture)
-- [Tech stack](#tech-stack)
-- [Project structure](#project-structure)
-- [Getting started](#getting-started)
-- [Testing](#testing)
-- [Deployment](#deployment)
-- [Known limitations](#known-limitations)
-- [License](#license)
+The three businesses offer free sample services, confirmed through the public API. No owner credentials are published. The first request may be slow if the free-tier backend is waking up.
 
-## Features
+## What it does
 
-- **Business discovery:** searchable, six-result forward/backward keyset pages with URL-backed navigation; no endless list.
-- **Public booking page per business:** customers view live availability, hold a slot and confirm it with a short form.
-- **Slot holds:** choosing a slot places a five-minute hold; the hold must still be valid when the booking is confirmed.
-- **Reschedule and cancel** flows for confirmed bookings.
-- **Waitlist:** customers can join a waitlist for a full slot. When a slot is released, the earliest waiting entry (first come, first served) is notified and the slot is reserved for them.
-- **Real-time availability:** slot changes are pushed to connected clients over Socket.IO, scoped to the business being viewed.
-- **Multi-tenant model:** each business owns its services, providers, resources, availability and slots. Staff accounts have a separate, more limited role from owners.
-- **Background jobs (BullMQ):** rolling seven-day slot generation catches up at worker startup and daily; expiry of stale holds, reminder and notification emails, optional no-show scoring.
-- **Optional AI no-show risk note:** if a Gemini API key is configured, a background job adds a risk note to bookings. With no key it does nothing.
-- **Email through Resend**, or logged to the console when no key is configured.
-
-## How double-booking is prevented
-
-MongoDB is the source of truth for slots, holds and bookings. Redis is not used to decide who holds a slot.
-
-1. **One atomic claim.** Taking a hold is a single conditional update: it moves a slot from `available` to `held` only if it is still `available`, so concurrent requests for the same slot cannot both succeed. The loser receives a `409`.
-2. **Capacity as unit documents.** A slot with capacity *N* is stored as *N* separate unit documents, so each claim still targets one document.
-3. **Fencing token.** Each hold gets a fresh `holdVersion`, the owning session id and an expiry time. Confirming a booking must present the matching `holdVersion`; a late confirm on a slot that was released and re-claimed fails with `409 SLOT_HOLD_EXPIRED`.
-4. **Transactions.** Claiming a hold and finalising a confirmation run inside MongoDB transactions, which is why the database must be a replica set.
-5. **Database constraints.** Partial unique indexes enforce one active hold per session and one confirmed booking per slot.
-6. **Side effects after commit.** Realtime events, emails and background-job enqueues happen after the transaction commits, so a failure there does not undo a confirmed booking.
-7. **Expiry.** Abandoned holds are released lazily when a slot is contended and by a background job that sweeps expired holds every minute.
-
-Redis is used for: login/magic-link rate limiting (atomic Lua `INCR` + `EXPIRE`), sessions, a short-lived cache, and the BullMQ queues.
+- **Customer booking:** searchable business directory, keyset pagination, live appointment availability, five-minute holds, guest confirmation, and magic-link management for email bookings.
+- **Business operations:** tenant-scoped services, providers, resources, recurring weekly availability, staff roles, booking outcome tracking, walk-ins, cancellation, and rescheduling.
+- **Waitlist:** when a slot opens, the earliest matching entry can receive a private claim token. Other visitors cannot take a reserved unit.
+- **Realtime updates:** Socket.IO events per business, with a refresh on reconnect, window focus and every eight seconds.
+- **Background processing:** rolling slot generation, hold and reservation expiry, reminders, email notifications, and optional Gemini no-show risk notes.
 
 ## Architecture
 
-```text
-Browser (React)  <--- HTTP + Socket.IO --->  Express API (apps/api)
-                                                |         |
-                                                |         +--> Redis: sessions, rate limits, cache, BullMQ queues
-                                                v
-                                             MongoDB (replica set): slots, bookings, tenants, waitlist
-                                                ^
-                         BullMQ worker (same codebase, separate process): slot generation, hold expiry, emails, no-show scoring
+```mermaid
+flowchart TB
+    Customer["Customer / staff browser"]
+
+    subgraph Web["Web · Vercel"]
+      Frontend["React + Vite"]
+    end
+
+    subgraph Backend["Backend · Render"]
+      API["Express API<br/>Auth, booking, availability"]
+      Jobs["BullMQ queue<br/>Scheduled and post-commit work"]
+      Worker["Worker process<br/>Slots, expiry, reminders"]
+    end
+
+    Mongo[("MongoDB replica set<br/>Authoritative booking state")]
+    Redis[("Redis / Upstash<br/>Sessions, cache, limits, queue")]
+    Mail["Resend<br/>Transactional email"]
+    AI["Gemini<br/>Optional risk note"]
+
+    Customer --> Frontend
+    Frontend -->|"REST requests"| API
+    API -->|"Socket.IO updates"| Frontend
+    API -->|"Atomic writes + transactions"| Mongo
+    API -->|"Sessions, cache and rate limits"| Redis
+    API -->|"Enqueue after commit"| Jobs
+    Jobs --- Redis
+    Jobs -->|"Consume jobs"| Worker
+    Worker -->|"Generate, expire, update"| Mongo
+    Worker -->|"Schedule follow-ups"| Jobs
+    API -.->|"Waitlist notification"| Mail
+    Worker --> Mail
+    Worker -.-> AI
 ```
 
-## Tech stack
+The API and worker run in separate processes with a shared MongoDB database and Redis-backed BullMQ queue. The Vercel frontend proxies API and Socket.IO requests to Render. MongoDB stores the booking state. Redis handles sessions, rate limiting, the directory cache and background jobs. Scheduled jobs run in the worker rather than blocking API requests. If a Socket.IO event is missed, the next availability refresh picks up the change, including changes made by the worker.
+
+### Technology stack
 
 | Layer | Technology |
-| :--- | :--- |
+| --- | --- |
 | Frontend | React 19, TypeScript, Vite, Tailwind CSS, shadcn/ui components |
-| API | Node.js, Express 4, TypeScript, Zod validation |
-| Database | MongoDB with Mongoose (transactions require a replica set) |
-| Sessions, rate limiting, queues | Redis (e.g. Upstash), BullMQ |
-| Real time | Socket.IO |
-| Email | Resend (optional) |
-| AI (optional) | Google Gemini, default model `gemini-3.5-flash-lite` |
-| Monorepo | npm workspaces and Turborepo |
+| API | Node.js, Express 4, TypeScript, Zod |
+| Persistence | MongoDB with Mongoose; replica-set transactions |
+| Sessions and jobs | Redis, BullMQ |
+| Realtime | Socket.IO |
+| External services | Resend email; Gemini risk note (optional) |
+| Workspace | npm workspaces, Turborepo |
 
-## Project structure
+## How double-booking is prevented
 
-```text
-apps/
-  api/            Express API, Socket.IO server and the BullMQ worker (src/server.ts, src/worker.ts)
-  web/            React + Vite frontend
-packages/
-  shared-types/   TypeScript types shared by API and web
-scripts/          Concurrency demo, smoke tests and other utility scripts
-.env.example      Environment variable template (copy to apps/api/.env)
+The design uses conditional MongoDB writes rather than Redis TTL locks. Each capacity unit is a separate slot document, so a room with capacity two has two independently claimable units.
+
+```mermaid
+sequenceDiagram
+    actor A as Customer A
+    actor B as Customer B
+    participant API as Express API
+    participant DB as MongoDB
+
+    Note over A,DB: One remaining capacity unit
+    par Concurrent claim
+        A->>API: POST /api/bookings/hold
+    and Concurrent claim
+        B->>API: POST /api/bookings/hold
+    end
+    API->>DB: Conditional available-to-held update
+    API->>DB: Competing conditional update
+    DB-->>API: One succeeds, one matches no unit
+    API-->>A: 201 + heldUntil
+    API-->>B: 409 SLOT_NOT_AVAILABLE
+    A->>API: POST /api/bookings/confirm
+    API->>DB: Transaction: verify hold and insert booking
+    DB-->>API: Commit
+    API-->>A: 201 Created
+    Note over API,DB: Enqueue side effects only after commit
 ```
+
+In this example, Customer A wins the race, but either request could succeed first. If there are several available units, the database allows one successful claim for each.
+
+1. **Conditional claim.** A claim updates only a future, available slot. A held unit cannot be claimed until it is released.
+2. **Transaction and unique indexes.** If a customer changes slots, releasing their previous hold and claiming the next one happen in a single transaction. Partial unique indexes enforce one active hold per session per business and one confirmed booking per slot per business. A unique provider/time/unit index prevents duplicate slot generation.
+3. **Fencing.** Each hold receives a fresh `holdVersion`, session ID and `heldUntil`. The confirm endpoint finds the slot held by that session. A transaction checks the version, expiry and appointment time before confirming the slot and inserting the booking.
+4. **Recovery.** Expired holds cannot be confirmed even before the cleanup job runs. A job checks for abandoned holds every minute, and a new claim can also trigger cleanup.
+5. **Side effects.** Email, realtime events and job enqueues follow a successful commit. External service failures do not roll back that booking.
+
+Related code: [slot indexes](apps/api/src/modules/slots/slots.model.ts) · [slot state transitions](apps/api/src/modules/slots/slots.service.ts) · [booking service](apps/api/src/modules/bookings/bookings.service.ts) · [booking indexes](apps/api/src/modules/bookings/bookings.model.ts)
+
+## Booking and waitlist lifecycle
+
+```mermaid
+flowchart TD
+    Available["Available capacity"]
+    Held["Held<br/>5-minute window"]
+    Confirmed["Confirmed booking"]
+    Released["Capacity released"]
+    Match{"Matching waitlist<br/>entry claimed?"}
+    Reserved["Reserved for one entry<br/>15-minute token window"]
+
+    Available -->|"Conditional guest hold"| Held
+    Held -->|"Valid confirmation + transaction"| Confirmed
+    Held -->|"Expired / switched slot"| Released
+    Confirmed -->|"Cancellation / reschedule"| Released
+    Released --> Match
+    Match -->|"No eligible reservation"| Available
+    Match -->|"FIFO match + transaction"| Reserved
+    Reserved -->|"Matching token claims unit"| Held
+    Reserved -->|"Reservation expires"| Released
+```
+
+A reserved unit is still stored with an available status, plus a waitlist entry and its token. After a slot is released, notifications are best-effort. Once reserved, other guests and staff cannot claim the unit. The reservation and notification state are saved in the same transaction. A customer who claims the reserved unit in time keeps the full five-minute hold even if the notification window ends. Confirmation marks the waitlist entry as converted in the booking transaction.
+
+The worker adds missing future slots at startup and daily at midnight UTC, using each business's timezone to calculate appointment dates. Fixed job IDs prevent duplicate startup jobs. Retries are limited, and a failure in one business does not stop slot generation for the others. Existing bookings are not replaced.
+
+Related code: [waitlist service](apps/api/src/modules/waitlist/waitlist.service.ts) · [rolling scheduler](apps/api/src/rolling-slot-generation.ts) · [worker](apps/api/src/worker.ts)
+
+## Security and reliability
+
+- Staff use opaque session cookies backed by Redis. The API checks business ownership and staff roles instead of trusting tenant IDs from the client.
+- Guest booking-management tokens are hashed before storage. The API checks access before retrieving, cancelling or rescheduling a booking.
+- Public discovery, booking and waitlist endpoints are rate-limited. Booking and discovery requests are allowed if the Redis limiter fails. Session and authentication checks are separate.
+- The realtime gateway resolves a staff session or public business slug server-side. Events scoped to a public business carry only booking-availability data, not customer details.
+- Reminders include booking, slot and reminder-version identity, so obsolete or cancelled schedules are skipped.
+- Gemini risk notes are optional. Booking works even if the model provider is unavailable.
+
+## Verification
+
+| Evidence | Verified result |
+| --- | --- |
+| Local regression suite | **27 passing tests:** 19 booking/API integration cases, 6 mocked Gemini cases, 2 scheduler checks |
+| GitHub Actions | [Scheduler release CI](https://github.com/AdityaBansal-code/AtomicQueue/actions/runs/52604889481): install, lint, build and tests |
+| Production smoke test | One successful hold and one conflict; guest confirmation, booking management, rescheduling, cancellation and owner login |
+| Provider smoke | A test booking saved a Gemini risk note. Both confirmation and cancellation emails reached the test inbox. |
+| Responsive and dependency audit | Desktop, 390px and 320px public flows checked; no horizontal overflow or JS errors on tested paths. Prior runtime/full dependency audits had zero known advisories. |
+
+The production checks used fictional test data, and the temporary records were removed afterward. These tests verify the listed scenarios, not sustained production traffic. Run dependency audits again before each release.
+
+### Reproduce the tests
+
+CI uses a disposable MongoDB replica set and Redis so transaction tests exercise real databases. The same command covers the scheduler and mocked Gemini responses. Never point test jobs at a production database.
+
+```bash
+docker run --rm -d --name aq-test-mongo -p 127.0.0.1:27020:27017 mongo:7 --replSet aqrs --bind_ip_all
+docker exec aq-test-mongo mongosh --quiet --eval "rs.initiate({_id:'aqrs',members:[{_id:0,host:'localhost:27017'}]})"
+docker run --rm -d --name aq-test-redis -p 127.0.0.1:6381:6379 redis:7-alpine
+# Wait until MongoDB reports db.hello().isWritablePrimary.
+```
+
+Set the environment variables below (Bash syntax, or `$env:NAME = 'value'` in PowerShell):
+
+```bash
+export NODE_ENV=test
+export MONGODB_URI='mongodb://127.0.0.1:27020/atomicqueue_test_local?replicaSet=aqrs&directConnection=true'
+export REDIS_URL='redis://127.0.0.1:6381/0'
+export FRONTEND_URL='http://127.0.0.1:8020'
+export SESSION_COOKIE_SECRET='local-test-only-secret'
+export DOTENV_CONFIG_PATH='/tmp/atomicqueue-no-dotenv'
+npm run test --workspace=@queueless/api
+```
+
+With the API running against an isolated demo environment:
+
+```bash
+node scripts/concurrency-demo.mjs http://localhost:4000 8
+npm run lint
+npm run build
+npm audit
+```
+
+The concurrency script creates a test tenant and sends simultaneous hold requests. It checks that the number of successful claims equals the available capacity. Do not run it against the shared public demo. Other [scripts](scripts/) exercise hold expiry, one-hold-per-session behavior and waitlist reservations. The [CI workflow](.github/workflows/ci.yml) documents the exact build and test environment.
 
 ## Getting started
 
-### Prerequisites
+### Repository layout
 
-- Node.js 20 or newer (the CI workflow runs Node 24)
-- A MongoDB **replica set** (MongoDB Atlas works; a standalone server does not support transactions)
-- A Redis instance (local, Docker, or an Upstash `rediss://` URL)
+```text
+apps/
+  api/            Express API, Socket.IO and BullMQ worker
+  web/            React + Vite frontend (customer and staff)
+packages/
+  shared-types/   Shared TypeScript contracts
+scripts/          Concurrency checks, smoke tests and local demo seed
+docs/             Deployment runbook
+.env.example      Environment template
+```
 
-### Install and configure
+### Prerequisites and configuration
+
+- Node.js 24 (matches CI)
+- npm, MongoDB replica set (local or Atlas), and Redis
+- Resend account for production email, plus a Gemini API key if you want risk notes
 
 ```bash
 git clone https://github.com/AdityaBansal-code/AtomicQueue.git
 cd AtomicQueue
-npm install
+npm ci
 cp .env.example apps/api/.env
 ```
 
-Edit `apps/api/.env`. The required values are `MONGODB_URI`, `REDIS_URL` and `SESSION_COOKIE_SECRET`. `GEMINI_API_KEY`, `RESEND_API_KEY` and `RESEND_FROM_EMAIL` are optional in development. In production, startup fails if the session secret is left at the placeholder, or if the Resend variables are missing.
+In PowerShell, replace the final command with `Copy-Item .env.example apps/api/.env`.
+
+Set the API and worker environment using [`.env.example`](.env.example). The database must support transactions.
+
+| Variable | Purpose |
+| --- | --- |
+| `MONGODB_URI` | Replica-set connection for slots and bookings |
+| `REDIS_URL` | Shared Redis connection for sessions, cache and BullMQ |
+| `SESSION_COOKIE_SECRET` | Unique signing secret (at least 16 characters in production) |
+| `FRONTEND_URL` | Web origin for CORS and outbound links |
+| `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Required in production, optional with console logging in development |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional risk notes (default model `gemini-3.5-flash-lite`) |
+
+Never commit real credentials. Use a TLS Redis connection and a long, high-entropy cookie secret in production. For reproducible builds, use the npm version pinned in package.json.
 
 ### Run locally
 
@@ -118,72 +251,38 @@ Edit `apps/api/.env`. The required values are `MONGODB_URI`, `REDIS_URL` and `SE
 npm run dev
 ```
 
-This starts the API (default port 4000) and the Vite dev server at http://localhost:5173, which proxies `/api` to the API. To run pieces separately:
+The Vite frontend runs at [localhost:5173](http://localhost:5173); the API defaults to port 4000. Start the worker in a second terminal:
 
 ```bash
-npm run dev --workspace=@queueless/api      # API only
-npm run dev --workspace=web                 # frontend only
-npm run worker --workspace=@queueless/api   # BullMQ worker
+npm run worker --workspace=@queueless/api
 ```
 
-## Testing
+To populate a fresh local demo, use the same isolated test setup above with a fresh MongoDB database name such as `atomicqueue_demo_local`, an isolated Redis database, and `NODE_ENV=test`, then run:
 
-- **Integration tests:** `apps/api/src/integration.spec.ts` covers cross-user slot contention, same-session contention, double confirmation and auth rate limiting. It uses Node's test runner and needs a MongoDB replica set and Redis.
-- **Concurrency demo:** `scripts/concurrency-demo.mjs [baseUrl] [racers]` fires simultaneous hold requests at one slot and checks that only the available capacity succeeds (the rest get `409 SLOT_NOT_AVAILABLE`). It needs a running API.
+```bash
+node --import tsx scripts/seed-local-demo.mts
+```
 
-  ```bash
-  node scripts/concurrency-demo.mjs                        # http://localhost:4000, 8 racers
-  node scripts/concurrency-demo.mjs https://your-deployment 12
-  ```
-- **Other scripts** in `scripts/` cover hold expiry, session holds, waitlist behaviour and a staging smoke test that creates a disposable tenant (never run it against real customer data).
-- **CI** (`.github/workflows/ci.yml`) runs install, lint, build and the integration tests against disposable local MongoDB and Redis.
+The seed script refuses to run against non-local services or a non-empty demo database. It prints the fictional businesses, their routes and local-only owner login details. Start the API and worker against the same demo environment.
 
 ## Deployment
 
-See the [deployment runbook](docs/deployment-checklist.md) for current hosting, read-only data checks, isolated staging verification, release order, and rollback instructions. The production smoke-test script creates data; do not run it against live tenants.
+[Deployment runbook](docs/deployment-checklist.md) · [Vercel routing configuration](apps/web/vercel.json)
 
-Production can be single-origin (the API serves `apps/web/dist`) or the existing Vercel web deployment can proxy API/Socket.IO requests to Render. The browser uses same-origin /api URLs in both cases.
+The frontend runs on Vercel. The Express API and BullMQ worker run on Render. Vercel proxies both `/api/*` and `/socket.io/*` to the backend. The API can also serve the built frontend for a single-origin deployment.
 
 ```bash
+npm ci
 npm run build
-npm run start --workspace=@queueless/api   # starts the worker and the server
+npm run start --workspace=@queueless/api  # Linux: starts both worker and API
 ```
 
-Use a replica-set MongoDB URI and a TLS Redis URL, set a strong `SESSION_COOKIE_SECRET`, and set `FRONTEND_URL` to the deployed origin so links in emails resolve. See the production checklist at the top of `.env.example`.
+Before releasing, verify replica-set support and the required indexes, check `/health` for MongoDB and Redis, check the worker separately, and run an isolated smoke test. Do not mix incompatible API and worker versions, clear queued jobs, or rewrite historical bookings during rollout.
 
 ## Known limitations
 
-- **No transactional outbox.** Realtime events, emails and queue jobs are sent after the booking transaction commits. If enqueueing a job fails, the failure is logged but not retried, so a confirmed booking can occasionally miss its follow-up job or email. A transactional outbox would close this gap and is not implemented.
-- **Integration coverage.** CI starts isolated MongoDB and Redis and runs the booking invariants; the browser demo and manual failure drills still require an explicit run.
-- **Expiry delay.** An expired hold on a slot nobody else tries to claim can still show as held for up to about a minute, until the next expiry sweep.
-- **Optional features** (Gemini no-show notes, Resend email) do nothing unless configured.
-- **Stale comment:** the `REDIS_URL` comment in `.env.example` still mentions "booking holds". Holds live in MongoDB; Redis is not used for them.
-
-## License
-
-No license file is currently included in this repository.
-
-
-### Booking invariants and local review
-
-- MongoDB is authoritative: a claim and a confirmation both require a future appointment; the confirmation additionally requires a valid hold expiry and fencing version.
-- Staff walk-in confirmation and booking insert are one MongoDB transaction. Reschedule and walk-in never consume capacity reserved by a waitlist.
-- Reservation and FIFO notification state commit together. Successful confirmation converts the reserved entry; an active five-minute hold survives the notification timeout. Public availability excludes reserved units except for their token holder.
-- Weekly templates reject invalid/overlapping windows. Generation additionally checks real half-open slot intervals, not just duplicate start times. Existing already-generated overlaps need review before deploying a migration; the app does not silently delete booked slots.
-- Browser availability refetches on socket events, reconnect/focus and an eight-second backstop, including worker-side changes. Reminder jobs use booking/slot/version identity and ignore cancelled or obsolete schedules.
-- API readiness checks MongoDB and Redis. Worker/job monitoring and a transactional outbox remain future production work.
-
-Run the regression tests with a dedicated localhost replica set and Redis (never a production database):
-
-```bash
-docker run --rm -d --name aq-test-mongo -p 127.0.0.1:27020:27017 mongo:7 --replSet aqrs --bind_ip_all
-docker exec aq-test-mongo mongosh --quiet --eval "rs.initiate({_id:'aqrs',members:[{_id:0,host:'localhost:27017'}]})"
-docker run --rm -d --name aq-test-redis -p 127.0.0.1:6381:6379 redis:7-alpine
-# Wait for the replica set to become primary before testing.
-# Export NODE_ENV=test, MONGODB_URI=mongodb://127.0.0.1:27020/atomicqueue_test_local?replicaSet=aqrs&directConnection=true,
-# REDIS_URL=redis://127.0.0.1:6381/0, FRONTEND_URL=http://localhost:8020,
-# SESSION_COOKIE_SECRET=local-test-only-secret, DOTENV_CONFIG_PATH=/tmp/atomicqueue-no-dotenv
-npm run test --workspace=@queueless/api
-```
-
-The regression suite verifies expiry before sweeping, past-slot rejection, transactional walk-in rollback, reservation and reschedule rules, overlap validation/generation, token-visible capacity, FIFO state, and stale reminder guards. The local candidate passed all 18 integration tests; remote CI still needs to run. A browser check covered guest hold/confirm, magic-link management, rescheduling, cancellation, and owner login with a separate browser watching availability. Local demo seeding is restricted to a fresh localhost database named `atomicqueue_demo*`; no production data is changed. Set the isolated test environment above, switch only the database name to a fresh `atomicqueue_demo_local`, use a separate Redis database, then run `node --import tsx scripts/seed-local-demo.mts` from the repository root. Start the API and worker against the same demo database. The fixture creates three fictional businesses (Cedar Wellness Studio, Northline Learning Lab, and Slate Meeting Rooms) and prints their public routes. Use their seeded local-only owner accounts for the dashboard; the fixture must never be used against a hosted environment. A deployed upgrade must re-check existing overlapping/reserved data and older queued reminder payloads (legacy reminder jobs without booking/version identity are skipped).
+- **No transactional outbox.** Follow-up emails, realtime events and queue enqueues occur after commit. If an enqueue fails, the booking remains valid but may miss the follow-up. The failure is logged.
+- **Realtime and worker availability.** The browser refreshes availability to recover missed socket events. An abandoned hold can remain visibly held until the minute sweep, but expired holds cannot be confirmed. The API health endpoint covers MongoDB/Redis readiness, not the worker's per-job health.
+- **Load and monitoring.** Concurrent claims have been integration-tested. Sustained production load, multiple Socket.IO instances and dedicated worker monitoring still need testing or development.
+- **Model uncertainty.** Gemini's no-show note is an advisory heuristic, not a validated prediction. Provider quotas and free-tier hosting may affect latency.
+- No license file is included yet.
